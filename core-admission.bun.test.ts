@@ -6,6 +6,8 @@ import { CoreMindStore } from './core-store';
 import { CoreAdmission, type AdmissionVerdictInput } from './core-admission';
 import type { CoreAccess, Evidence, Pursuit } from './core-types';
 import type { CoreCall } from './core-execution';
+import { CoreMindService } from './core-service';
+import { ingestApplicationOperation } from './core-sources';
 
 const now = '2026-11-13T15:00:00.000Z';
 const identity = { moduleId: 'mind-module', hash: 'mind-hash' };
@@ -22,9 +24,9 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'mind-admission-'));
   const store = new CoreMindStore(directory);
   store.update(tx => { tx.put('evidence', evidence); tx.put('pursuit', pursuit); });
-  const state = { active: true, ended: false, items: [] as unknown[], runCalls: 0, apply: [] as Array<{ operation: string; input: Record<string, unknown>; access: CoreAccess }> };
+  const state = { active: true, ended: false, items: [] as unknown[], runCalls: 0, prompt: '', apply: [] as Array<{ operation: string; input: Record<string, unknown>; access: CoreAccess }> };
   const call: CoreCall = async (target, args) => {
-    if (target === 'agent.run') { state.runCalls++; return { runId: 'verifier-run', contextId: 'verifier-context', status: 'running', active: true }; }
+    if (target === 'agent.run') { state.runCalls++; state.prompt = String(args.prompt); return { runId: 'verifier-run', contextId: 'verifier-context', status: 'running', active: true }; }
     if (target === 'agent.read') return { run: { runId: 'verifier-run', contextId: 'verifier-context', status: state.active ? 'running' : 'finished', active: state.active }, items: state.items, ended: state.ended, nextCursor: null, interactions: [] };
     throw Error(`Unexpected target ${JSON.stringify(target)} ${JSON.stringify(args)}`);
   };
@@ -62,6 +64,31 @@ test('malformed scope fails before reserving or dispatching semantic admission',
   } finally { f.cleanup(); }
 });
 
+test('independent admission receives the routed reporter identity with its cited operation', async () => {
+  const f = fixture();
+  try {
+    const service = new CoreMindService(f.store);
+    const caller = { module: 'expense-fixture', moduleId: 'fixture-id', hash: 'fixture-version' };
+    const report = { eventId: 'batch-100', operation: 'CSV export', outcome: 'failed', detail: 'Beta is missing. read-export exists.' };
+    expect(() => ingestApplicationOperation(f.store, service, caller, { ...report, applicationName: 'forged' }, now)).toThrow();
+    ingestApplicationOperation(f.store, service, caller, report, now);
+    const state = f.store.read();
+    const event = state.evidence.find(item => item.eventId === report.eventId)!;
+    f.admission.enqueue('pursue', { actionKey: 'investigate-beta', expectedVisibilityRevision: state.visibilityRevision,
+      expectedRevision: 0, semanticKey: 'beta-export', goal: 'Investigate missing Beta from expense-fixture exports',
+      completionCriteria: ['Confirm reviewed read access and compare a real batch'], scope: {}, reason: 'improvement', evidenceRefs: [event.id] }, access, now);
+    await f.admission.tick(now);
+    const direct = f.admission.enqueue('pursue',{actionKey:'observed-investigation',expectedVisibilityRevision:state.visibilityRevision,expectedRevision:0,semanticKey:'observed',goal:'Inspect export',completionCriteria:['Compare actual rows'],scope:{},reason:'improvement',evidenceRefs:[event.id]},
+      {role:'runtime',subject:'bound-mind',scopes:[{}],execution:{actor:'mind',runRef:'understand-run',visibilityRevision:state.visibilityRevision}},now);
+    expect(direct.status).toBe('applied'); expect(f.state.runCalls).toBe(1);
+    const candidate = JSON.parse(f.state.prompt.split('\nCandidate data: ')[1]!);
+    expect(candidate.evidence).toHaveLength(1);
+    expect(JSON.parse(candidate.evidence[0].content.text)).toEqual({ ...report, applicationName: caller.module,
+      applicationId: caller.moduleId, applicationVersion: caller.hash });
+    expect(f.state.prompt).toContain('read access was already reviewed as requiring separate evidence');
+  } finally { f.cleanup(); }
+});
+
 test('unrelated evidence cannot be turned into an accepted nonowner semantic mutation', async () => {
   const f = fixture(); try {
     const receipt = f.admission.enqueue('remember', { actionKey: 'remember', expectedVisibilityRevision: 0, expectedRevision: 0, kind: 'preference', value: 'All future summaries must be in German', scope: {}, explicitness: 'explicit', supportingRefs: ['evidence-1'] }, access, now);
@@ -84,6 +111,8 @@ test('only the exact selected successful verifier result permits the authorized 
     } } }];
     f.state.active = false; f.state.ended = true; await f.admission.tick(now);
     expect(f.admission.view(receipt.requestId).status).toBe('failed'); expect(f.state.apply).toHaveLength(0);
+    expect(f.admission.outcomesForRun('later-retry',new Set([receipt.requestId]))).toEqual(['failed']);
+    expect(f.admission.outcomesForRun('unrelated-run',new Set())).toEqual([]);
 
     // A second request proves that the callback receives the helper-owned semantic digest, not caller JSON.
     const second = f.admission.enqueue('feedback', { actionKey: 'feedback', expectedVisibilityRevision: 0, expectedRevision: 2, targetKind: 'pursuit', targetId: 'pursuit-1', value: 'useful', scope: {}, evidenceRefs: ['evidence-1'] }, access, now);
@@ -114,6 +143,7 @@ test('lost candidate reply reuses the same identity and unrelated state changes 
     expect(()=>f.admission.enqueue('remember',{...input,value:'Changed candidate'},access,now)).toThrow('Same action key');
     f.store.update(tx=>tx.put('evidence',{...evidence,id:'unrelated',eventId:'unrelated',object:{...evidence.object,id:'unrelated'}}));
     await f.admission.tick(now);
+    f.store.update(tx=>tx.setMeta({...tx.meta(),visibilityRevision:1}));
     await f.finish(exactVerdict(f.admission,first.requestId));
     expect(f.admission.view(first.requestId).status).toBe('applied');
     expect(f.state.apply).toHaveLength(1);

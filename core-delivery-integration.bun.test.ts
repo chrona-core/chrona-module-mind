@@ -3,7 +3,8 @@ import {Database} from 'bun:sqlite';
 import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {CoreMindStore} from './core-store';
+import {CoreMindStore,coreDigest} from './core-store';
+import {validateToolArgs} from '../Chrona/packages/kernel/src/modules/module-tool-contract';
 import {CoreMindService} from './core-service';
 import {CoreActions,type DocumentArtifact} from './core-actions';
 import {CoreApplication} from './core-application';
@@ -12,28 +13,28 @@ import {CoreDelivery,deliveryPrepareSchema,type DeliveryPrepare} from './core-de
 import {CoreDeliveryAdmission} from './core-delivery-admission';
 import type {CoreCall,Target,ToolFact} from './core-execution';
 import type {CoreAccess} from './core-types';
-import {candidateAdmissionInputSchema,candidateAdmissionOutputSchema,candidateReceiptSchema} from '../../../../../../contracts/src/steward/module-candidates';
-import {moduleToolSchema} from '../../../../../../contracts/src/steward/module-tool';
-import {parseSubmit,parseReceipt} from '../author/contracts';
-import {createPages,type PageTool} from '../web/pages';
-import {assertExplicitRetryIssuesFreshAttempt} from '../../__testing__/state-machine-invariants';
+import {candidateAdmissionInputSchema,candidateAdmissionOutputSchema,candidateReceiptSchema} from '../Chrona/packages/contracts/src/steward/module-candidates';
+import {moduleToolSchema} from '../Chrona/packages/contracts/src/steward/module-tool';
+import {parseSubmit,parseReceipt} from '../chrona-module-author/contracts';
+import {createPages,type PageTool} from '../chrona-module-web/pages';
+import {assertExplicitRetryIssuesFreshAttempt} from '../Chrona/packages/kernel/src/__testing__/state-machine-invariants';
 
-const identity={moduleId:'mind-delivery-integration',hash:'b'.repeat(40)};
-const author={moduleId:'actual-author',hash:'a'.repeat(40)};
+const identity={moduleId:'mind-delivery-integration',hash:'b'.repeat(64)};
+const author={moduleId:'actual-author',hash:'a'.repeat(64)};
 const owner:CoreAccess={subject:'authenticated-owner',role:'owner',scopes:[{}]};
 const material={name:'timetable',dir:'packages/timetable-stage/source',intent:{changes:['Read the published timetable'],preserves:['Existing apps']},materialDigest:'c'.repeat(64)};
 type Run={runId:string;contextId:string;status:string;active:boolean;ended:boolean;items:unknown[];args:Record<string,unknown>};
 
 /** Only the kernel gateway is replaced. Runs, admissions, stages and commands survive restarts in SQLite. */
 class Gateway {
- readonly db:Database;lostSubmit=false;submitRefusal:Error|undefined;authorHash=author.hash;active=false;directoryVersion=0;sourceCalls=0;readCalls=0;
- receipt=candidateReceiptSchema.parse({receiptId:'original-receipt',admissionId:'original-admission',requestKey:'original-submit-key',submitter:author,state:'pending_approval',approvalId:'approval',members:[{name:material.name,moduleId:'new-timetable',hash:'d'.repeat(40),versionId:'version',expectedActiveHash:null,materialDigest:material.materialDigest,status:'pending_review',selected:false}]});
+ readonly db:Database;lostSubmit=false;submitRefusal:Error|undefined;authorHash=author.hash;authorStatus='active';active=false;directoryVersion=0;sourceCalls=0;readCalls=0;baselineHash:string|null=null;
+ receipt=candidateReceiptSchema.parse({receiptId:'original-receipt',admissionId:'original-admission',requestKey:'original-submit-key',submitter:author,state:'pending_approval',approvalId:'approval',member:{name:material.name,moduleId:'new-timetable',hash:'d'.repeat(64),versionId:'version',expectedActiveHash:null,materialDigest:material.materialDigest,status:'pending_review',selected:false}});
  constructor(directory:string){this.db=new Database(join(directory,'fake-kernel.sqlite'));this.db.exec('CREATE TABLE runs(key TEXT PRIMARY KEY,json TEXT NOT NULL); CREATE TABLE commands(seq INTEGER PRIMARY KEY,target TEXT NOT NULL,args TEXT NOT NULL,key TEXT); CREATE TABLE receipts(id TEXT PRIMARY KEY,admission TEXT NOT NULL,key TEXT NOT NULL,json TEXT NOT NULL);');}
  runs(){return (this.db.query('SELECT json FROM runs ORDER BY rowid').all() as {json:string}[]).map(r=>JSON.parse(r.json) as Run);}
  get(runId:string){const r=this.runs().find(r=>r.runId===runId);if(!r)throw Error('Unknown gateway run');return r;}
  save(r:Run){this.db.query("UPDATE runs SET json=? WHERE json_extract(json,'$.runId')=?").run(JSON.stringify(r),r.runId);}
  commands(tool:string){return (this.db.query('SELECT target,args,key FROM commands ORDER BY seq').all() as {target:string;args:string;key:string|null}[]).filter(r=>{const t=JSON.parse(r.target) as Target;return typeof t==='string'?t===tool:t.tool===tool;}).map(r=>({target:JSON.parse(r.target) as Target,args:JSON.parse(r.args) as Record<string,unknown>,key:r.key}));}
- result(runId:string,target:Target,output:unknown,callId=typeof target==='string'?target:target.tool,principal=typeof target==='string'&&target==='modules.admit'?{moduleId:'system:modules',hash:'system'}:typeof target==='object'&&target.moduleId===author.moduleId?author:identity,status='succeeded'){
+ result(runId:string,target:Target,output:unknown,callId=typeof target==='string'?target:target.tool,principal=typeof target==='object'&&target.moduleId===author.moduleId?author:identity,status='succeeded'){
   const r=this.get(runId);expect(r.active).toBe(true);expect(r.args.tools as Target[]).toContainEqual(target);
   const value:ToolFact={...principal,runId,callId,target,status,outputState:status==='unknown'?'pending':'complete',output};
   r.items.push({kind:'tool-result',payload:{type:'tool-result',value}});this.save(r);
@@ -43,9 +44,8 @@ class Gateway {
  readonly call:CoreCall=async(target,args,options)=>{
   this.db.query('INSERT INTO commands(target,args,key) VALUES(?,?,?)').run(JSON.stringify(target),JSON.stringify(args),options?.key??null);
   if(target==='modules.receipt')return this.readReceipt(args);
-  if(target==='modules.list')return {items:[{id:identity.moduleId,name:'mind',status:'active',activeHash:identity.hash},{id:author.moduleId,name:'author',status:'active',activeHash:this.authorHash},{id:'pi-current',name:'pi',status:'active',activeHash:'e'.repeat(40)},{id:'chat-current',name:'chat',status:'active',activeHash:'f'.repeat(40)},...(this.directoryVersion?[{id:'unrelated',name:'unrelated',status:'active',activeHash:'1'.repeat(40)}]:[]),...(this.active?[{id:'new-timetable',name:'timetable',status:'active',activeHash:'d'.repeat(40)}]:[])],nextCursor:null};
-  if(target==='modules.describe')return {items:[...['prepare','stage','submit','receipt'].map(tool=>({target:{moduleId:author.moduleId,tool},description:tool})),{target:{moduleId:'pi-current',tool:'models'},description:'Model inventory'}],nextCursor:null};
-  if(target==='modules.admit')return candidateAdmissionOutputSchema.parse({admissionId:this.receipt.admissionId,...candidateAdmissionInputSchema.parse(args)});
+  if(target==='modules.list')return {items:[{id:identity.moduleId,name:'mind',status:'active',activeHash:identity.hash},{id:author.moduleId,name:'author',status:this.authorStatus,activeHash:this.authorHash},{id:'pi-current',name:'pi',status:'active',activeHash:'e'.repeat(64)},{id:'chat-current',name:'chat',status:'active',activeHash:'f'.repeat(64)},...(this.directoryVersion?[{id:'unrelated',name:'unrelated',status:'active',activeHash:'1'.repeat(64)}]:[]),...(this.active||this.baselineHash?[{id:'new-timetable',name:'timetable',status:'active',activeHash:this.active?'d'.repeat(64):this.baselineHash}]:[])],nextCursor:null};
+  if(target==='modules.tools')return {items:[...['prepare','source','stage','submit','receipt'].map(tool=>({target:{moduleId:author.moduleId,tool},description:tool})),{target:{moduleId:'pi-current',tool:'models'},description:'Model inventory'}],nextCursor:null};
   if(target==='agent.run'){
    const prior=this.db.query('SELECT json FROM runs WHERE key=?').get(options?.key??'') as {json:string}|null;
    if(prior){const r=JSON.parse(prior.json) as Run;expect(r.args).toEqual(args);return r;}
@@ -56,21 +56,20 @@ class Gateway {
   if(target==='agent.read'){this.readCalls++;const r=this.get(String(args.runId));return {run:r,items:r.items,ended:r.ended,nextCursor:null,interactions:[]};}
   if(target==='agent.stop'){const r=this.get(String(args.runId));return {...r,stopConfirmed:!r.active};}
   if(typeof target==='object'&&target.moduleId===author.moduleId){
-   if(target.tool==='stage')return {name:args.name,dir:material.dir,materialDigest:material.materialDigest,files:3,bytes:123};
+   if(target.tool==='stage')return {name:args.name,dir:material.dir,materialDigest:material.materialDigest,files:3,bytes:123,
+    ...(args.requestKey ? {admission: candidateAdmissionOutputSchema.parse({admissionId:this.receipt.admissionId,requestKey:args.requestKey,submitter:author,target:{name:material.name,moduleId:null,expectedActiveHash:null}})} : {})};
    if(target.tool==='submit'){
-    const command=parseSubmit(JSON.parse(String(args.input)));
-    expect(command).toEqual({admissionId:this.receipt.admissionId,requestKey:this.receipt.requestKey,items:[{name:material.name,dir:material.dir,intent:material.intent}]});expect(options?.key).toBe(command.requestKey);
+    const command=parseSubmit(args.input);
+    expect(command).toEqual({admissionId:this.receipt.admissionId,requestKey:this.receipt.requestKey,item:{name:material.name,dir:material.dir,intent:material.intent,materialDigest:material.materialDigest}});expect(options?.key).toBe(command.requestKey);
     if(this.submitRefusal)throw this.submitRefusal;
     this.db.query('INSERT INTO receipts(id,admission,key,json) VALUES(?,?,?,?)').run(this.receipt.receiptId,command.admissionId,command.requestKey,JSON.stringify(this.receipt));
     if(this.lostSubmit)throw Error('Lost submit reply');return structuredClone(this.receipt);
    }
-   if(target.tool==='receipt'){const selector=parseReceipt(JSON.parse(String(args.input)));return this.readReceipt('receiptId'in selector?selector:{admissionId:selector.admissionId,key:selector.requestKey});}
+   if(target.tool==='receipt'){const selector=parseReceipt(args.input);return this.readReceipt('receiptId'in selector?selector:{admissionId:selector.admissionId,key:selector.requestKey});}
   }
   if(typeof target==='object'&&target.moduleId==='new-timetable'&&target.tool==='lookup')return {departure:'09:00',arrival:'11:30',source:'published timetable'};
   if(typeof target==='object'&&target.moduleId==='chat-current'){this.sourceCalls++;throw Error('Source offline');}
-  if(typeof target==='object'&&target.tool==='component-set')return {type:'MindWorkspace'};
   if(typeof target==='object'&&target.tool==='page-set')return {};
-  if(target==='timers.list')return {items:[{id:'mind-core'}]};
   throw Error(`Unexpected gateway call ${JSON.stringify(target)}`);
  };
  private readReceipt(selector:Record<string,unknown>){
@@ -97,13 +96,13 @@ class Fixture {
  closeStores(){this.delivery.close();this.proof.close();this.runtime.close();this.actions.close();this.application.close();this.store.close();}
  restart(){this.closeStores();this.open();}
  close(){this.closeStores();this.gateway.close();rmSync(this.directory,{recursive:true,force:true});}
- goal(key='original-goal'){const p=this.service.pursue({actionKey:key,expectedRevision:0,expectedVisibilityRevision:this.store.read().visibilityRevision,semanticKey:key,goal:'Find a published train arriving before noon',completionCriteria:['Published departure and arrival times before noon'],scope:{},reason:'explicit-goal',evidenceRefs:[]},owner).value!;this.originalGoalId??=p.id;return p;}
+ goal(key='original-goal'){const p=this.service.pursue({actionKey:key,expectedRevision:0,expectedVisibilityRevision:this.store.read().visibilityRevision,semanticKey:key,nextStage:'development',goal:'Find a published train arriving before noon',completionCriteria:['Published departure and arrival times before noon'],scope:{},reason:'explicit-goal',evidenceRefs:[]},owner).value!;this.originalGoalId??=p.id;return p;}
  get pursuit(){return this.store.read().pursuits.find(p=>p.id===this.originalGoalId)!;}
  access(){return this.runtime.accessForCaller('current-bound-worker',true,this.runtime.journal.outstanding()?.runId??undefined);}
  mutation(actionKey:string){return {actionKey,pursuitId:this.pursuit.id,expectedRevision:this.pursuit.revision,expectedVisibilityRevision:this.store.read().visibilityRevision};}
  async prepare(proofs=true){
   const run=this.gateway.runs().at(-1)!;
-  if(proofs){await this.gateway.invoke(run.runId,'modules.admit',{requestKey:'original-admit-key',submitter:author,targets:[{name:material.name,moduleId:null,expectedActiveHash:null}]});await this.gateway.invoke(run.runId,{moduleId:author.moduleId,tool:'stage'},{name:material.name});}
+  if(proofs){await this.gateway.invoke(run.runId,{moduleId:author.moduleId,tool:'stage'},{name:material.name,requestKey:'original-admit-key'});}
   const input:DeliveryPrepare={...this.mutation(`prepare-delivery:${this.gateway.receipt.requestKey}`),author,admissionId:this.gateway.receipt.admissionId,requestKey:this.gateway.receipt.requestKey,items:[material],criteria:this.pursuit.completionCriteria};
   const receipt=await this.delivery.prepare(input,this.access());return {run,input,id:receipt.id};
  }
@@ -121,16 +120,16 @@ function hold(f:Fixture){
  expect(f.runtime.pendingControl(p.id)).toBe(true);
 }
 test.each(['xx','a'.repeat(41)])('kernel, Author and Mind accept the same valid target name %s',name=>{
- const admission=candidateAdmissionInputSchema.parse({requestKey:'admit',submitter:author,targets:[{name,moduleId:null,expectedActiveHash:null}]});
- const command=parseSubmit({admissionId:'admission',requestKey:'submit',items:[{name,dir:material.dir,intent:material.intent}]});
+ const admission=candidateAdmissionInputSchema.parse({requestKey:'admit',submitter:author,target:{name,moduleId:null,expectedActiveHash:null}});
+ const command=parseSubmit({admissionId:'admission',requestKey:'submit',item:{name,dir:material.dir,intent:material.intent}});
  const prepared=deliveryPrepareSchema.parse({pursuitId:'p',expectedRevision:1,expectedVisibilityRevision:0,actionKey:'prepare',author,admissionId:'admission',requestKey:command.requestKey,items:[{...material,name}],criteria:['Requested behavior works']});
- expect(prepared.items[0].name).toBe(admission.targets[0].name);
- expect(command.items[0].name).toBe(prepared.items[0].name);
+ expect(prepared.items[0].name).toBe(admission.target.name);
+ expect(command.item.name).toBe(prepared.items[0].name);
 });
 test.each(['x','a'.repeat(42)])('admission rejects names the runnable module manifest cannot accept: %s',name=>{
  expect(candidateAdmissionInputSchema.safeParse({requestKey:'admit',submitter:author,targets:[{name,moduleId:null,expectedActiveHash:null}]}).success).toBe(false);
  expect(()=>parseSubmit({admissionId:'admission',requestKey:'submit',items:[{name,dir:material.dir,intent:material.intent}]})).toThrow();
- expect(deliveryPrepareSchema.safeParse({pursuitId:'p',expectedRevision:1,expectedVisibilityRevision:0,actionKey:'prepare',author,admissionId:'admission',requestKey:'submit',items:[{...material,name}],criteria:['Requested behavior works']}).success).toBe(false);
+ expect(deliveryPrepareSchema.safeParse({pursuitId:'p',expectedRevision:1,expectedVisibilityRevision:0,actionKey:'prepare',author,admissionId:'admission',requestKey:'submit',items:[{...material,name},{...material,name:'second'}],criteria:['Requested behavior works']}).success).toBe(false);
 });
 test('autoSubmit defaults off; enabling submits once with the prepared key, even across restart',async()=>{
  const f=new Fixture();try{
@@ -138,7 +137,7 @@ test('autoSubmit defaults off; enabling submits once with the prepared key, even
   expect(f.runtime.view().autonomousPublishing.enabled).toBe(false);expect(f.gateway.commands('submit')).toHaveLength(0);
   autoSubmit(f);expect(f.runtime.view().autonomousPublishing.enabled).toBe(true);
   await f.runtime.tick(false,false);expect(f.gateway.commands('submit')).toHaveLength(1);
-  expect(JSON.parse(String(f.gateway.commands('submit')[0].args.input)).requestKey).toBe(r.input.requestKey);
+  expect((f.gateway.commands('submit')[0].args.input as {requestKey: string}).requestKey).toBe(r.input.requestKey);
   await f.runtime.tick(false,false);f.restart();await f.runtime.reconcileOriginals();await f.runtime.tick(false,false);
   expect(f.gateway.commands('submit')).toHaveLength(1);expect(f.gateway.commands('modules.receipt').length).toBeGreaterThan(0);
  }finally{f.close();}
@@ -150,12 +149,17 @@ test('disabling autoSubmit still reconciles an existing submission and releases 
   expect(f.store.read().settings.autoSubmit).toBe(false);
   expect(f.delivery.pendingFor(f.pursuit.id)).toBe(true);
   f.gateway.receipt.state='approved';
-  f.gateway.receipt.members[0].selected=true;
-  f.gateway.receipt.members[0].status='approved';
+  f.gateway.receipt.member.selected=true;
+  f.gateway.receipt.member.status='approved';
   f.gateway.active=true;
   f.restart();
   await f.runtime.reconcileOriginals();
   expect(f.delivery.pendingFor(f.pursuit.id)).toBe(false);
+  f.service.claim({ pursuitId: f.pursuit.id, expectedRevision: f.pursuit.revision,
+   expectedVisibilityRevision: f.store.read().visibilityRevision, actionKey: 'follow-up-claim' },
+   { subject: 'runtime', role: 'runtime', scopes: [{}], execution: { actor: 'mind', runRef: 'new-worker' } });
+  f.delivery.cleanupWithdrawn();
+  expect(f.delivery.detail(prepared.id,owner)).toMatchObject({ withdrawn: false, receipt: { state: 'approved' } });
   expect(f.gateway.commands('submit')).toHaveLength(1);
   expect(f.gateway.commands('modules.receipt').length).toBeGreaterThan(0);
   expect(f.pursuit.status).not.toBe('done');
@@ -234,8 +238,8 @@ test('autoSubmit rechecks controls and settings after asynchronous validation, b
 test('actual terminal runtime captures admission and stage before release/scrub; explicit owner handoff survives restart, then original goal resumes through reviewed actions',async()=>{
  const f=new Fixture();try{
   f.goal();await f.runtime.tick();const {run,id,input}=await f.prepare();
-  const selected=run.args.tools as Target[];expect(selected).toContainEqual({moduleId:identity.moduleId,tool:'delivery'});expect(selected).not.toContainEqual({moduleId:author.moduleId,tool:'submit'});expect(selected).not.toContainEqual({moduleId:'pi-current',tool:'models'});
-  expect(String(run.args.prompt)).toContain('materialDigest');expect(String(run.args.prompt)).toContain('Finish this run after preparing');
+  const selected=run.args.tools as Target[];expect(selected).toContainEqual({moduleId:identity.moduleId,tool:'delivery-prepare'});expect(selected).not.toContainEqual({moduleId:identity.moduleId,tool:'delivery'});expect(selected).not.toContainEqual({moduleId:author.moduleId,tool:'submit'});expect(selected).not.toContainEqual({moduleId:'pi-current',tool:'models'});
+  expect(String(run.args.prompt)).toContain('material.from set to the absolute build directory');expect(String(run.args.prompt)).toContain('The coordinator submits and observes activation');
   f.gateway.finish(run.runId);await f.runtime.tick();
   expect(f.runtime.journal.outstanding()).toBeUndefined();expect(f.pursuit.currentActor).toBeUndefined();expect(f.pursuit.revision).toBe(input.expectedRevision+1);
   expect(f.runtime.journal.all()[0].facts.every(fact=>fact.output===undefined)).toBe(true);
@@ -243,10 +247,10 @@ test('actual terminal runtime captures admission and stage before release/scrub;
   expect(f.gateway.commands('submit')).toEqual([]);f.restart();
   await f.delivery.submit(id,owner);expect(f.gateway.commands('submit')).toHaveLength(1);expect(f.delivery.detail(id,owner).observation).toBe('pending approval');
   f.gateway.directoryVersion++;await f.runtime.tick();expect(f.gateway.runs()).toHaveLength(1);expect(f.runtime.view().phase).toBe('idle');
-  f.gateway.receipt.state='approved';f.gateway.receipt.members[0].selected=true;f.gateway.receipt.members[0].status='approved';f.gateway.active=true;
+  f.gateway.receipt.state='approved';f.gateway.receipt.member.selected=true;f.gateway.receipt.member.status='approved';f.gateway.active=true;
   await f.delivery.reconcile(id,owner);expect(f.delivery.pendingFor(f.pursuit.id)).toBe(false);expect(f.pursuit.status).not.toBe('done');
   await f.runtime.tick();const continuation=f.runtime.journal.outstanding()!;expect(continuation.subject).toBe(f.pursuit.id);expect(continuation.runId).not.toBe(run.runId);expect(f.pursuit.goal).toBe('Find a published train arriving before noon');
-  const grant=await f.application.grant({moduleId:'new-timetable',activeHash:'d'.repeat(40),tool:'lookup',effect:'read',params:{route:'one'},description:'Owner-reviewed timetable lookup'},owner);
+  const grant=await f.application.grant({moduleId:'new-timetable',activeHash:'d'.repeat(64),tool:'lookup',effect:'read',params:{route:'one'},description:'Owner-reviewed timetable lookup'},owner);
   const document=await f.actions.applicationRead({...f.mutation('read-original-goal'),adapterId:grant.id,params:{route:'one'}},f.access()) as DocumentArtifact;
   expect(document.body).toContain('11:30');expect(document.body).toContain('published timetable');expect(f.pursuit.status).not.toBe('done');
   // Real result is available to the existing independent-verification path; activation itself created no candidate.
@@ -260,9 +264,29 @@ test('lost explicit submit is queried by original admission/key after restart an
   await expect(f.delivery.submit(id,owner)).rejects.toThrow('Lost submit');f.restart();
   f.service.forget({actionKey:'forget-original-goal',expectedVisibilityRevision:0,target:{kind:'evidence',id:f.pursuit.evidenceRefs[0]}},owner);
   const cleanup=f.runtime.cleanupWithdrawn();expect(cleanup.delivery?.deferred).toBe(0);expect(f.delivery.detail(id,owner).payload).toBeNull();
-  expect(readFileSync(join(f.directory,'mind-delivery.sqlite')).includes(Buffer.from('Existing apps'))).toBe(false);
+  expect(readFileSync(join(f.directory,'mind.sqlite')).includes(Buffer.from('Existing apps'))).toBe(false);
   await f.delivery.reconcile(id,owner);expect(f.gateway.commands('modules.receipt').map(c=>({admissionId:c.args.admissionId,requestKey:c.args.key}))).toEqual([{admissionId:'original-admission',requestKey:'original-submit-key'}]);
   expect(f.gateway.commands('submit')).toHaveLength(1);expect(f.delivery.detail(id,owner).withdrawn).toBe(true);
+ }finally{f.close();}
+});
+
+test('Author upgrade clears review for the stale proof even with autoSubmit disabled',async()=>{
+ const f=new Fixture();try{
+  const {id}=await ready(f);
+  expect(f.delivery.list({},owner).items).toContainEqual(expect.objectContaining({id,needsDecision:true}));
+  f.gateway.authorStatus='paused';
+  await f.runtime.reconcileOriginals();
+  await expect(f.delivery.submit(id,owner)).rejects.toThrow('paused');
+  expect(f.delivery.detail(id,owner).status).toBe('coordinator-ready');
+  f.gateway.authorStatus='active';f.gateway.authorHash='9'.repeat(64);f.gateway.directoryVersion++;f.restart();
+  await f.runtime.reconcileOriginals();
+  expect(f.delivery.list({},owner).items).toContainEqual(expect.objectContaining({id,status:'failed',needsDecision:false}));
+  expect(f.delivery.detail(id,owner)).toMatchObject({receipt:null,withdrawn:false});
+  expect(f.delivery.pendingFor(f.pursuit.id)).toBe(false);
+  f.now=new Date(Date.parse(f.now)+60000).toISOString();await f.runtime.tick();
+  expect(f.gateway.runs()).toHaveLength(2);
+  expect(f.runtime.journal.outstanding()?.subject).toBe(f.pursuit.id);
+  expect(f.gateway.commands('submit')).toHaveLength(0);
  }finally{f.close();}
 });
 
@@ -270,7 +294,7 @@ test('known failure releases real runtime work; a fresh attempt uses a new deliv
  const f=new Fixture();try{
   await assertExplicitRetryIssuesFreshAttempt({
    runFailingAttempt:async()=>{
-    const prepared=await ready(f);f.gateway.authorHash='9'.repeat(40);
+    const prepared=await ready(f);f.gateway.authorHash='9'.repeat(64);
     await expect(f.delivery.submit(prepared.id,owner)).rejects.toThrow('Author');
     expect(f.delivery.detail(prepared.id,owner)).toMatchObject({status:'failed',receipt:null});
     expect(f.delivery.pendingFor(f.pursuit.id)).toBe(false);expect(f.gateway.commands('submit')).toHaveLength(0);
@@ -343,12 +367,12 @@ test('runtime cleanup returns the exact application helper result, counts it onc
   f.goal();await f.runtime.tick();const {run,id}=await f.prepare();f.gateway.finish(run.runId);await f.runtime.tick();
   // A second real owner goal can make an application read while the first waits for handoff.
   const other=f.goal('cleanup-read');await f.runtime.tick();const second=f.store.read().pursuits.find(p=>p.id===other.id)!;const current=f.runtime.journal.outstanding()!;
-  expect(current.subject).toBe(second.id);f.gateway.active=true;const grant=await f.application.grant({moduleId:'new-timetable',activeHash:'d'.repeat(40),tool:'lookup',effect:'read',params:{route:'one'},description:'Owner-reviewed timetable lookup'},owner);
+  expect(current.subject).toBe(second.id);f.gateway.active=true;const grant=await f.application.grant({moduleId:'new-timetable',activeHash:'d'.repeat(64),tool:'lookup',effect:'read',params:{route:'one'},description:'Owner-reviewed timetable lookup'},owner);
   const secondAccess=f.runtime.accessForCaller('bound',true,current.runId!);
   const document=await f.actions.applicationRead({actionKey:'cleanup-read',pursuitId:second.id,expectedRevision:second.revision,expectedVisibilityRevision:0,adapterId:grant.id,params:{route:'one'}},secondAccess) as DocumentArtifact;
   f.service.forget({actionKey:'forget-read',expectedVisibilityRevision:0,target:{kind:'evidence',id:second.evidenceRefs[0]}},owner);
   const cleanup=f.runtime.cleanupWithdrawn();expect(cleanup.application).toEqual(f.actions.applicationCleanup);expect(cleanup.application).toMatchObject({scrubbed:1,deferred:0,checkpoint:'complete'});expect(cleanup.deferred).toBeGreaterThanOrEqual(0);expect(()=>f.actions.read(document.ref,owner)).toThrow();
-  expect(f.delivery.detail(id,owner).withdrawn).toBe(true);expect(f.delivery.detail(id,owner).payload).toBeNull();
+  expect(f.delivery.detail(id,owner).withdrawn).toBe(false);
   expect(f.runtime.cleanupWithdrawn().delivery).toEqual({deferred:0});
  }finally{f.close();}
 });
@@ -356,30 +380,68 @@ test('runtime cleanup returns the exact application helper result, counts it onc
 test('delivery manifest uses the actual tool contract and truthfully separates worker preparation from owner submission',()=>{
  const manifest=JSON.parse(readFileSync(join(import.meta.dir,'module.json'),'utf8')) as {tools:unknown[];uses:string[]};
  const tools=manifest.tools.map(tool=>moduleToolSchema.parse(tool));expect(tools.find(t=>t.name==='delivery')?.visibility).toEqual(['owner','modules']);
- expect(manifest.uses).toContain('mind.delivery');expect(manifest.uses).toContain('author.submit');expect(manifest.uses).toContain('mind.applications');expect(manifest.uses).toContain('pi.models');
+ const prepare=tools.find(t=>t.name==='delivery-prepare')!;
+ expect(prepare.visibility).toEqual(['modules']);
+ const args={admissionId:'original-admission',material:{dir:material.dir,intent:material.intent}};
+ expect(validateToolArgs(prepare,args)).toEqual(args);
+ for(const key of ['input','op','action','operation']){
+  expect(()=>validateToolArgs(prepare,{...args,[key]:'prepare'})).toThrow('Invalid tool arguments');
+ }
+ expect(manifest.uses).not.toContain('mind.delivery');
+ expect(manifest.uses).toContain('mind.delivery-prepare');expect(manifest.uses).toContain('author.submit');expect(manifest.uses).toContain('mind.applications');expect(manifest.uses).toContain('pi.models');
 });
 
 // Exercise the actual entry-point router in addition to the runtime integration above.
-test('entry point enforces actual callers and keeps reconciling after source errors while observations coalesce',async()=>{
+test.each(['new', 'update'] as const)('entry point prepares a %s application from original Author facts',async mode=>{
  const directory=mkdtempSync(join(tmpdir(),'mind-entry-delivery-')),gateway=new Gateway(directory);
+ if(mode==='update'){
+  gateway.baselineHash='1'.repeat(64);
+  gateway.receipt={...gateway.receipt,member:{...gateway.receipt.member,expectedActiveHash:gateway.baselineHash}};
+ }
  const handlers=new Map<string,(event:any)=>Promise<any>>();let disconnect:(()=>void)|undefined;
  class FakeModelError extends Error{constructor(readonly code:string,message:string){super(message);}}
  const manifest=JSON.parse(readFileSync(join(import.meta.dir,'module.json'),'utf8')) as {tools:unknown[]};
  const pageTools=new Map<string,PageTool>(manifest.tools.map(value=>moduleToolSchema.parse(value)).filter(tool=>tool.visibility.includes('owner')).map(tool=>[tool.name,{moduleId:identity.moduleId,inputSchema:tool.parameters}]));
  const pages=createPages({dataDir:join(directory,'web'),modules:async()=>[{id:identity.moduleId,name:'mind',status:'active',activeHash:identity.hash}],tools:async()=>pageTools});
- const registeredCall:CoreCall=async(target,args,options)=>typeof target==='object'&&['component-set','page-set'].includes(target.tool)?pages.tool(target.tool,args,{kind:'module',module:'mind',moduleId:identity.moduleId,hash:identity.hash}):gateway.call(target,args,options);
- const sdk={chrona:{paths:{data:directory,module:import.meta.dir},dependencies:{chat:'chat-current',web:'web-current'},call:registeredCall},on:(name:string,handler:(event:any)=>Promise<any>)=>handlers.set(name,handler),onDisconnect:(handler:()=>void)=>{disconnect=handler;},ModelError:FakeModelError};
+ const readTarget={moduleId:'expense-fixture-id',tool:'read-export'};
+ const observationApps=new Map([['qq-id','qq'],['catalog-id','catalog']]);
+ let approvalRequest:Record<string,unknown>|undefined, approved:'approved'|'denied'|undefined, reads=0;
+ let failedPageRegistration=false;
+ const registeredCall:CoreCall=async(target,args,options)=>{
+  if(target==='approvals.request'){approvalRequest=args;expect((options as {mode?:string}).mode).toBe('async');return {callId:'approval-call'};}
+  if(target==='modules.describe'&&args.moduleId===readTarget.moduleId)return {name:'expense-fixture',status:'active',activeHash:'expense-hash'};
+  if(target==='modules.describe'&&observationApps.has(String(args.moduleId)))return {name:observationApps.get(String(args.moduleId)),status:'active',activeHash:'report-v1',
+   ...(args.observationInventory?{observationInventory:{schema:1,points:[{id:'query.failed',operation:'Read catalog',trigger:'Query failed',source:'index.ts',symbol:'lookup',fields:['pointId','eventId','count','firstAt'],windowMs:60_000,maxCount:1}]}}:{})};
+  if(target==='modules.tools'&&(args.target as typeof readTarget|undefined)?.moduleId===readTarget.moduleId)return {source:{hash:'expense-hash'},admission:{readOnly:true}};
+  if(typeof target==='object'&&target.moduleId===readTarget.moduleId){reads++;expect(options?.expectedTarget).toEqual({moduleId:readTarget.moduleId,hash:'expense-hash'});return {rows:['Beta']};}
+  if(typeof target==='object'&&target.tool==='page-set'){
+   if(!failedPageRegistration){failedPageRegistration=true;throw new FakeModelError('failed','Injected Web registration failure');}
+   return pages.tool(target.tool,args,{kind:'module',module:'mind',moduleId:identity.moduleId,hash:identity.hash});
+  }
+  return gateway.call(target,args,options);
+ };
+ const callStatus=async(selector:{target:unknown;key:string})=>{
+  if(!approvalRequest)throw new FakeModelError('not_found','No original approval');
+  expect(selector.target).toBe('approvals.request');
+  return approved?{status:'succeeded',output:{decision:approved}}:{status:'waiting'};
+ };
+ const sdk={chrona:{self:{...identity,name:'mind'},paths:{data:directory,module:import.meta.dir},dependencies:{chat:'chat-current',web:'web-current'},call:registeredCall,callStatus},on:(name:string,handler:(event:any)=>Promise<any>)=>handlers.set(name,handler),onDisconnect:(handler:()=>void)=>{disconnect=handler;},ModelError:FakeModelError};
  mock.module('chrona',()=>sdk);
  const ownerCaller={kind:'owner'},workerCaller={kind:'module',...identity};
  const tool=async(id:string,value?:Record<string,unknown>,caller:unknown=ownerCaller,executionRunId?:string)=>{
-  const response=await handlers.get('tool')!({id,args:value===undefined?{}:{input:JSON.stringify(value)},caller,call:executionRunId?{executionRunId}:undefined});return JSON.parse(response.result.json) as any;
+  const args=value===undefined?{}:id==='delivery-prepare'?value:{input:JSON.stringify(value)};
+  const response=await handlers.get('tool')!({id,args,caller,call:executionRunId?{executionRunId}:undefined});return JSON.parse(response.result.json) as any;
  };
  try{
   await import(`./index.ts?delivery-integration=${Date.now()}`);
+  for(let attempt=0;attempt<100&&!failedPageRegistration;attempt++)await Bun.sleep(10);
+  expect(failedPageRegistration).toBe(true);
+  expect(handlers.has('timer')).toBe(false);
+  await handlers.get('activated')!({});
   for(let attempt=0;attempt<100&&!(await pages.get('mind','main'));attempt++)await Bun.sleep(10);
   const registeredPage=await pages.get('mind','main');expect(registeredPage).not.toBeNull();
-  const extension=Object.values(registeredPage!.extensions!)[0]!;expect(extension.tools).toContain('applications');expect(extension.tools).toContain('delivery');expect(extension.tools).not.toContain('admission-verdict');
-  await tool('pursue',{actionKey:'entry-goal',expectedRevision:0,expectedVisibilityRevision:0,semanticKey:'entry-goal',goal:'Prepare a useful timetable capability',completionCriteria:['Actual published timetable result'],scope:{},reason:'explicit-goal',evidenceRefs:[]});
+  const extension=registeredPage!;expect(extension.tools).toContain('applications');expect(extension.tools).toContain('delivery');expect(extension.tools).not.toContain('admission-verdict');
+  await tool('pursue',{actionKey:'entry-goal',expectedRevision:0,expectedVisibilityRevision:0,semanticKey:'entry-goal',nextStage:'development',goal:'Prepare a useful timetable capability',completionCriteria:['Actual published timetable result'],scope:{},reason:'explicit-goal',evidenceRefs:[]});
   await tool('check');
   // Source observation no longer owns the coordinator await; wait for its actual asynchronous completion.
   for(let attempt=0;attempt<50&&gateway.runs().length===0;attempt++){await new Promise<void>(resolve=>setImmediate(resolve));await tool('check');}
@@ -398,19 +460,56 @@ test('entry point enforces actual callers and keeps reconciling after source err
   expect(Buffer.byteLength(JSON.stringify(chunk.wire))).toBeLessThanOrEqual(32000);
   expect((await readTool('artifact',{ref:document.ref},ownerCaller)).value.body).toBe(body);
   expect((await readTool('detail',{id:p.id})).value.artifacts[0].body).toBeUndefined();
-  const preparation={operation:'prepare',pursuitId:p.id,expectedRevision:p.revision,expectedVisibilityRevision:0,actionKey:'entry-prepare',author,admissionId:'original-admission',requestKey:'original-submit-key',items:[material],criteria:p.completionCriteria};
-  await expect(tool('delivery',preparation,ownerCaller)).rejects.toThrow('kernel-bound');
-  await expect(tool('delivery',preparation,workerCaller,'wrong-run')).rejects.toThrow('kernel-bound');
-  await expect(tool('delivery',{...preparation,role:'owner'},{kind:'module',moduleId:'unrelated',hash:identity.hash})).rejects.toThrow('kernel-bound');
-  const prepared=await tool('delivery',preparation,workerCaller,run.runId);expect(prepared.status).toBe('awaiting-worker-proof');
+  for(const decision of ['denied'] as const){
+   approvalRequest=undefined;approved=undefined;
+   const action=handlers.get('tool')!({id:'action',caller:workerCaller,
+    call:{id:`read-${decision}`,executionRunId:run.runId,deadlineAt:new Date(Date.now()+60_000).toISOString()},
+    args:{input:JSON.stringify({target:'application-read',pursuitId:p.id,applicationTarget:readTarget,params:{batchId:'batch-100'}})}});
+   for(let attempt=0;attempt<50&&!approvalRequest;attempt++)await Bun.sleep(10);
+   expect(approvalRequest).toMatchObject({title:'读取 expense-fixture.read-export',preview:'{"batchId":"batch-100"}'});
+   expect(reads).toBe(0);
+   const value=JSON.parse((await action).result.json);
+   expect(value).toMatchObject({status:'unknown',reason:'awaiting-read-approval'});
+   approved=decision;
+   for(let attempt=0;attempt<50;attempt++){
+    await tool('check');
+    const detail=(await readTool('detail',{id:p.id})).value;
+    if(detail.readApprovals.some((receipt:{reason:string})=>receipt.reason==='read-denied'))break;
+    await Bun.sleep(10);
+   }
+   expect((await readTool('detail',{id:p.id})).value.readApprovals).toContainEqual(expect.objectContaining({status:'failed',reason:'read-denied'}));
+   expect(reads).toBe(0);
+  }
+  const firstAt=new Date().toISOString();
+  for(const [moduleId,module] of observationApps){
+   const report={pointId:'query.failed',eventId:`f${'a'.repeat(64)}`,firstAt,count:1};
+   const observe=async(hash:string,pointId=report.pointId)=>JSON.parse((await handlers.get('tool')!({id:'observe',args:{report:{...report,pointId}},caller:{kind:'module',moduleId,module,hash}})).result.json);
+   expect(await observe('report-v1')).toMatchObject({accepted:true});
+   expect(await observe('report-v1','unknown.point')).toMatchObject({error:{message:'unknown_point'}});
+   await expect(observe('report-v0')).rejects.toMatchObject({code:'conflict'});
+  }
+  const preparation={admissionId:'original-admission',material:{dir:material.dir,intent:material.intent}};
+  await expect(tool('delivery-prepare',preparation,ownerCaller)).rejects.toThrow('kernel-bound');
+  await expect(tool('delivery-prepare',preparation,workerCaller,'wrong-run')).rejects.toThrow('kernel-bound');
+  await expect(tool('delivery-prepare',{...preparation,role:'owner'},{kind:'module',moduleId:'unrelated',hash:identity.hash})).rejects.toThrow('kernel-bound');
+  await expect(tool('delivery-prepare',{...preparation,pursuitId:'different'},workerCaller,run.runId)).rejects.toMatchObject({code:'invalid'});
+  for(const args of [{op:'prepare'},{action:'prepare'}]){
+   await expect(tool('delivery',args,workerCaller,run.runId)).rejects.toMatchObject({code:'invalid'});
+  }
+  const target={name:material.name,moduleId:mode==='update'?'new-timetable':null,expectedActiveHash:gateway.baselineHash};
+  const admission={admissionId:preparation.admissionId,requestKey:'original-admit-key',submitter:author,target};
+  if(mode==='update')gateway.result(run.runId,{moduleId:author.moduleId,tool:'source'},{admission});
+  gateway.result(run.runId,{moduleId:author.moduleId,tool:'stage'},{...material,...(mode==='new'?{admission}:{})});
+  const prepared=await tool('delivery-prepare',preparation,workerCaller,run.runId);expect(prepared.status).toBe('awaiting-worker-proof');
   await expect(tool('delivery',{operation:'list'},workerCaller,run.runId)).rejects.toThrow('actual owner');
   await expect(tool('delivery',{operation:'submit',id:prepared.id,role:'owner'},{kind:'module',moduleId:'unrelated',hash:identity.hash})).rejects.toThrow('actual owner');
-  await gateway.invoke(run.runId,'modules.admit',{requestKey:'original-admit-key',submitter:author,targets:[{name:material.name,moduleId:null,expectedActiveHash:null}]});await gateway.invoke(run.runId,{moduleId:author.moduleId,tool:'stage'},{name:material.name});
   gateway.finish(run.runId);
-  const reads=gateway.readCalls,sourceCalls=gateway.sourceCalls;await tool('check');expect(gateway.readCalls).toBeGreaterThan(reads);expect(gateway.sourceCalls).toBe(sourceCalls);
+  const previousReads=gateway.readCalls,sourceCalls=gateway.sourceCalls;await tool('check');expect(gateway.readCalls).toBeGreaterThan(previousReads);expect(gateway.sourceCalls).toBe(sourceCalls);
   p=inspection.read().pursuits[0];expect(p.currentActor).toBeUndefined();expect(p.status).not.toBe('done');inspection.close();
-  const webCaller={kind:'module',moduleId:'web-current',hash:'e'.repeat(40)};
-  expect((await tool('delivery',{operation:'detail',id:prepared.id},webCaller)).status).toBe('coordinator-ready');
+  const webCaller={kind:'module',moduleId:'web-current',hash:'e'.repeat(64)};
+  expect(await tool('delivery',{operation:'detail',id:prepared.id},webCaller)).toMatchObject({status:'coordinator-ready',
+   materials:[{name:material.name,materialDigest:material.materialDigest,...(mode==='update'?{baseline:{moduleId:target.moduleId,expectedActiveHash:target.expectedActiveHash}}:{})}]});
+  gateway.receipt={...gateway.receipt,requestKey:`delivery:${coreDigest(preparation.admissionId)}`};
   await tool('delivery',{operation:'submit',id:prepared.id},webCaller);expect(gateway.commands('submit')).toHaveLength(1);
   await expect(tool('delivery',{operation:'detail',id:prepared.id,access:owner},ownerCaller)).rejects.toThrow('Unexpected delivery fields');
  }finally{disconnect?.();mock.restore();gateway.close();rmSync(directory,{recursive:true,force:true});}

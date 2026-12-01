@@ -1,21 +1,27 @@
 {
   "name": "chrona-mind",
   "private": true,
+  "type": "module",
   "scripts": {
     "build": "bun run build.ts",
+    "debug-prompt": "bun run debug-prompt.ts",
     "test": "bun run test:core && bun run test:ui",
     "test:core": "bun test --timeout 20000 ./core-*.bun.test.ts",
     "test:ui": "bun test --timeout 20000 ./workspace-*.bun.test.ts*",
     "test:sources": "bun test --timeout 20000 ./core-sources*.bun.test.ts"
   },
   "dependencies": {
-    "react": "19.2.8",
-    "react-dom": "19.2.8",
     "zod": "4.3.6"
   },
   "devDependencies": {
+    "@types/bun": "1.4.4",
+    "@types/node": "22.20.5",
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.2",
-    "happy-dom": "21.0.4"
+    "happy-dom": "21.0.4",
+    "typescript": "5.9.3",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "lucide-react": "1.75.0"
   }
 }

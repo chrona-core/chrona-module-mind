@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { CoreError, type CoreMeta, type CoreRecords, type CoreSettings, type CoreState, type Receipt, type RecordKind, type Understanding, type ContextResult, type Scope, type Pursuit } from "./core-types";
 
-export const CORE_DATABASE_FILE = "mind-core.sqlite";
+export const CORE_DATABASE_FILE = "mind.sqlite";
 export function canonical(value: unknown): string {
   if (value === null || typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
   if (typeof value === "number" && Number.isFinite(value)) return JSON.stringify(value);
@@ -36,7 +36,8 @@ type RetractionWork = RetractionOptions & {
 };
 type ContextCollection = {
   limit: number; maxBytes: number; query: string; applies: (item: { scope: Scope }) => boolean;
-  readable: (scope: Scope) => boolean; includeCompleted?: boolean;
+  readable: (scope: Scope) => boolean; includeCompleted?: boolean; includeEndedFollowUps?: boolean; excludePursuitId?: string;
+  evidenceFilter?: (evidence: CoreRecords['evidence']) => boolean;
 };
 type ContextCandidate = {
   kind: "understandings" | "pursuits"; item: Understanding | Pursuit;
@@ -101,6 +102,11 @@ export class CoreTransaction {
   list<K extends RecordKind>(kind: K): CoreRecords[K][] {
     return this.db.query<{ data: string }, [string]>("SELECT data FROM mind_records WHERE kind=? ORDER BY id").all(kind).map(row => JSON.parse(row.data) as CoreRecords[K]);
   }
+  applicationObservationPoints(source: string, since: string, limit: number): string[] {
+    return this.db.query<{ point: string }, [string, string, number]>(`SELECT json_extract(data,'$.observationPoint') AS point
+      FROM mind_records WHERE kind='evidence' AND json_extract(data,'$.sourceIdentity')=?
+      AND json_extract(data,'$.receivedAt')>=? AND point IS NOT NULL LIMIT ?`).all(source, since, limit).map(row => row.point);
+  }
   put<K extends RecordKind>(kind: K, value: CoreRecords[K]): void {
     this.write();
     this.db.query("INSERT INTO mind_records(kind,id,data) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data").run(kind, value.id, canonical(value));
@@ -108,7 +114,7 @@ export class CoreTransaction {
   delete(kind: RecordKind, id: string): void { this.write(); this.db.query("DELETE FROM mind_records WHERE kind=? AND id=?").run(kind, id); }
   meta(): CoreMeta { return this.setting<CoreMeta>("meta"); }
   setMeta(value: CoreMeta): void { this.setSetting("meta", value); }
-  settings(): CoreSettings { return this.setting<CoreSettings>("settings"); }
+  settings(): CoreSettings { return { followUpEnabled: false, followUpHours: 24, followUpTimeout: 'pause', ...this.setting<CoreSettings>('settings') }; }
   setSettings(value: CoreSettings): void { this.setSetting("settings", value); }
   private setting<T>(key: string): T {
     const row = this.db.query<{ data: string }, [string]>("SELECT data FROM mind_meta WHERE key=?").get(key);
@@ -178,7 +184,7 @@ export class CoreTransaction {
     }
     if (!result.checkpoints.length) result.unknowns.push("no_source_coverage");
   }
-  private contextCandidates(options: Pick<ContextCollection, "applies" | "readable" | "includeCompleted">): ContextCandidate[] {
+  private contextCandidates(options: Pick<ContextCollection, "applies" | "readable" | "includeCompleted" | "includeEndedFollowUps" | "excludePursuitId">): ContextCandidate[] {
     const evidence = new Map<string, CoreRecords["evidence"] | undefined>();
     const source = (id: string) => {
       if (!evidence.has(id)) evidence.set(id, this.get("evidence", id));
@@ -187,7 +193,9 @@ export class CoreTransaction {
     const checkpoints = this.list("checkpoint"), understandings = new Map(this.list("understanding").map(u => [u.id, u]));
     const items: Array<{ kind: ContextCandidate["kind"]; item: Understanding | Pursuit }> = [
       ...[...understandings.values()].filter(u => options.applies(u) && u.status !== "retracted").map(item => ({ kind: "understandings" as const, item })),
-      ...this.list("pursuit").filter(p => options.applies(p) && p.status !== "ended" && (options.includeCompleted || p.status !== "done")).map(item => ({ kind: "pursuits" as const, item })),
+      ...this.list("pursuit").filter(p => p.id !== options.excludePursuitId && options.applies(p) &&
+        (p.status !== "ended" || options.includeEndedFollowUps && p.followUp?.phase === "closed") &&
+        (options.includeCompleted || p.status !== "done")).map(item => ({ kind: "pursuits" as const, item })),
     ];
     return items.flatMap(({ kind, item }) => {
       const refs = "supportingRefs" in item ? [...item.supportingRefs, ...item.opposingRefs] : [...item.evidenceRefs,
@@ -200,7 +208,7 @@ export class CoreTransaction {
       return ready ? [{ kind, item, evidence: sources as CoreRecords["evidence"][], score: 0 }] : [];
     });
   }
-  visiblePursuits(options: Pick<ContextCollection, "applies" | "readable" | "limit">): Pursuit[] {
+  visiblePursuits(options: Pick<ContextCollection, "applies" | "readable" | "limit" | "includeEndedFollowUps">): Pursuit[] {
     return this.contextCandidates({ ...options, includeCompleted: true }).filter(c => c.kind === "pursuits").map(c => c.item as Pursuit)
       .sort((a,b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)).slice(0, options.limit);
   }
@@ -227,6 +235,19 @@ export class CoreTransaction {
       understandings: [], pursuits: [], evidence: [], feedback: [], checkpoints: [], unknowns: [], truncated: false };
     this.contextCoverage(result);
     candidates.forEach(candidate => this.addContextRecord(result, candidate, options));
+    const { evidenceFilter } = options;
+    if (evidenceFilter) {
+      const checkpoints = this.list('checkpoint');
+      const recent = this.list('evidence').filter(e => applies(e) && evidenceFilter(e) && !e.retractedAt && !e.expiredAt && !e.content?.truncated &&
+        (e.actor === 'user' || e.sourceKind === 'application') && checkpoints.some(cp => cp.sourceIdentity === e.sourceIdentity &&
+          cp.epoch === e.epoch && cp.scopeRevision === e.scopeRevision && cp.coverage.complete && !cp.coverage.gap));
+      for (const evidence of recent.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit)) {
+        if (result.evidence.some(e => e.id === evidence.id)) continue;
+        const next = [...result.evidence, evidence];
+        if (Buffer.byteLength(canonical({ ...result, evidence: next })) > maxBytes) { result.truncated = true; continue; }
+        result.evidence = next;
+      }
+    }
     for (const feedback of this.list("feedback").filter(applies).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit)) {
       if (Buffer.byteLength(canonical({ ...result, feedback: [...result.feedback, feedback] })) > maxBytes) {
         result.truncated = true; break;
@@ -248,9 +269,12 @@ export class CoreTransaction {
   invalidateUnderstanding(id: string, now: string): void {
     for (const p of this.list("pursuit")) {
       if (!p.understandingRefs.includes(id) || p.status === "ended") continue;
-      p.revision++; p.updatedAt = now;
+      p.revision++; p.updatedAt = now; p.decisionRevision = p.revision;
       if (p.currentActor) p.currentActor.stopRequested = true;
       p.status = "waiting"; p.waitReason = "understanding changed; execution and result require fresh verification";
+      if (p.waitFor === "external") {
+        delete p.waitFor; delete p.wakeOnResultOf; delete p.resultWaitSince; delete p.nextCheckAt; delete p.watchFields; delete p.capabilityWait;
+      }
       delete p.verification; this.put("pursuit", p);
     }
   }
@@ -295,8 +319,9 @@ export class CoreTransaction {
       pursuits.add(p.id);
       p.evidenceRefs = p.evidenceRefs.filter(id => !removed.has(id));
       p.understandingRefs = p.understandingRefs.filter(id => !understandings.has(id));
-      p.goal = ""; p.semanticKey = coreDigest(["withdrawn", p.id]); p.completionCriteria = [];
+      p.goal = ""; p.semanticKey = coreDigest(["withdrawn", p.id]); p.completionCriteria = []; delete p.resultAssertions;
       delete p.nextStep; delete p.verification; p.artifactRefs = [];
+      if (p.followUp) p.followUp = { phase: 'closed' };
       p.paused = true; p.status = p.evidenceRefs.length || p.understandingRefs.length ? "waiting" : "ended";
       p.waitReason = p.currentActor ? "source withdrawn; stop requested, execution unconfirmed" : "source withdrawn; requires new evidence";
       if (p.currentActor) p.currentActor.stopRequested = true;
@@ -319,11 +344,13 @@ export class CoreTransaction {
     if (!Number.isSafeInteger(expectedRevision) || settings.revision !== expectedRevision) {
       throw new CoreError("CONFLICT", `Version mismatch: expected ${expectedRevision}, current ${settings.revision}`);
     }
-    const permitted = ["organizerProviderId", "organizerModel", "mainProviderId", "mainModel", "enabled", "learningEnabled", "notifyEnabled", "autoSubmit", "timezone", "quietStart", "quietEnd", "eventRetentionDays", "diagnosticRetentionDays", "maxDatabaseBytes"];
+    const permitted = ["organizerProviderId", "organizerModel", "mainProviderId", "mainModel", "enabled", "learningEnabled", "notifyEnabled", "autoSubmit", "followUpEnabled", "followUpHours", "followUpTimeout", "timezone", "quietStart", "quietEnd", "eventRetentionDays", "diagnosticRetentionDays", "maxDatabaseBytes"];
     if (Object.keys(patch).some(k => !permitted.includes(k))) invalidInput("Unknown or privileged setting");
     const next = { ...settings, ...patch, revision: settings.revision + 1 };
-    for (const key of ["enabled", "learningEnabled", "notifyEnabled", "autoSubmit"] as const) if (typeof next[key] !== "boolean") invalidInput("Invalid boolean setting");
+    for (const key of ["enabled", "learningEnabled", "notifyEnabled", "autoSubmit", "followUpEnabled"] as const) if (typeof next[key] !== "boolean") invalidInput("Invalid boolean setting");
     for (const key of ["eventRetentionDays", "diagnosticRetentionDays"] as const) if (!Number.isSafeInteger(next[key]) || next[key] < 1 || next[key] > 3650) invalidInput("Retention must be 1..3650 days");
+    if (!Number.isInteger(next.followUpHours) || next.followUpHours! < 1 || next.followUpHours! > 168 ||
+        !['start', 'pause', 'cancel'].includes(next.followUpTimeout ?? '')) invalidInput('Follow-up timeout requires 1–168 hours and a valid decision');
     if (!Number.isSafeInteger(next.maxDatabaseBytes) || next.maxDatabaseBytes < 65536) invalidInput("Invalid storage high-water mark");
     try { new Intl.DateTimeFormat("en", { timeZone: next.timezone }); } catch (error) { throw new CoreError("INVALID_INPUT", `Invalid timezone: ${String(error)}`); }
     for (const v of [next.quietStart, next.quietEnd]) if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) invalidInput("Invalid quiet hours");
@@ -382,11 +409,14 @@ export class CoreMindStore {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (lstatSync(directory).isSymbolicLink()) throw new Error("Mind private directory must not be a symlink");
     this.path = join(resolve(directory), CORE_DATABASE_FILE);
+    if (!existsSync(this.path) && ["mind-core.sqlite", "mind-execution.sqlite", "mind-delivery.sqlite", "mind-delivery-admission.sqlite", "mind-application.sqlite", "mind-artifacts.sqlite", "mind-notifications.sqlite"].some(name => existsSync(join(directory, name)))) {
+      throw new Error("Legacy Mind storage requires an explicit offline migration; refusing to start an empty database");
+    }
     if (existsSync(this.path) && (!lstatSync(this.path).isFile() || lstatSync(this.path).isSymbolicLink())) throw new Error("Mind core database must be a regular file");
     this.db = new Database(this.path, { create: true, strict: true });
     chmodSync(this.path, 0o600);
-    this.db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
-    // DELETE journal avoids a long-lived WAL copy of forgotten snippets. This is logical deletion, not forensic erasure.
+    this.db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
+    // Logical deletion applies to every private table; cleanup checkpoints report any remaining WAL reader.
     this.db.exec(`CREATE TABLE IF NOT EXISTS mind_meta(key TEXT PRIMARY KEY, data TEXT NOT NULL CHECK(json_valid(data)));
       CREATE TABLE IF NOT EXISTS mind_records(kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data)), PRIMARY KEY(kind,id));
       CREATE TABLE IF NOT EXISTS mind_receipts(subject TEXT NOT NULL, action_key TEXT NOT NULL, digest TEXT NOT NULL, result TEXT NOT NULL CHECK(json_valid(result)), at TEXT NOT NULL, PRIMARY KEY(subject,action_key));

@@ -6,6 +6,18 @@ import {CoreExecutionJournal,CoreExecutor,type CoreCall,type Execution} from './
 function fixture(){const dir=mkdtempSync(join(tmpdir(),'mind-execution-'));const journal=new CoreExecutionJournal(dir);return {dir,journal,cleanup(){journal.close();rmSync(dir,{recursive:true,force:true});}};}
 const input={purpose:'understand' as const,subject:'batch:1',revision:1,visibilityRevision:1,prompt:'Understand source evidence',tools:[{moduleId:'mind-id',tool:'progress'}]};
 const now='2026-11-13T14:00:00.000Z';
+test('main, admission and verification journals share one file and preserve independent budgets',()=>{
+ const f=fixture(),admission=new CoreExecutionJournal(f.dir,undefined,'admission'),verification=new CoreExecutionJournal(f.dir,undefined,'verification');
+ try{
+  const entries=[f.journal,admission,verification].map(journal=>journal.prepare(input,now,1));
+  for(const [i,journal] of [f.journal,admission,verification].entries()){
+   expect(journal.all().map(e=>e.id)).toEqual([entries[i]!.id]);
+   expect(()=>journal.prepare(input,now,1)).toThrow('Previous execution');
+   const e=entries[i]!;e.settled=true;journal.save(e);
+   expect(()=>journal.prepare(input,now,1)).toThrow('budget');
+  }
+ }finally{verification.close();admission.close();f.cleanup();}
+});
 test('lost reply and restart reconcile exact original run once, only complete real selected tool results settle',async()=>{
  const f=fixture();let runCalls=0;const keys:string[]=[];let settled:Execution|undefined;
  const call:CoreCall=async(target,args,options)=>{if(target==='agent.run'){runCalls++;keys.push(options!.key!);if(runCalls===1)throw Error('reply lost');return {runId:'r',contextId:'c',active:true,status:'running'};}
@@ -15,6 +27,31 @@ test('lost reply and restart reconcile exact original run once, only complete re
  ]};throw Error('Unexpected '+target);};
  try{f.journal.prepare(input,now);await new CoreExecutor(f.journal,call,{current:()=>true,settle:async e=>{settled=e;}}).reconcile(now);expect(f.journal.outstanding()?.status).toBe('unknown');
  await new CoreExecutor(f.journal,call,{current:()=>true,settle:async e=>{settled=structuredClone(e);}}).reconcile(now);expect(keys[0]).toBe(keys[1]);expect(settled?.facts.map(f=>f.callId)).toEqual(['yes']);expect(settled?.facts[0]?.at).toBe(now);expect(f.journal.outstanding()).toBeUndefined();}finally{f.cleanup();}
+});
+test('unsupported direct exposure falls back only after the original command is confirmed unadmitted',async()=>{
+ const f=fixture();try{
+  const target={moduleId:'mind-id',tool:'verdict',direct:true};
+  const e=f.journal.prepare({...input,tools:[target]},now);
+  const keys:string[]=[];
+  let recovered=false;
+  const call:CoreCall=async(name,args,options)=>{
+   if(name==='agent.recover'){expect(args).toEqual({requestKey:e.key});return {state:recovered?'unadmitted':'pending'};}
+   if(name==='agent.run'){
+    keys.push(options!.key!);
+    if(options?.key===e.key)throw Object.assign(new Error('Provider does not support direct Run tools'),{reason:'unsupported'});
+    expect(args.tools).toEqual([{moduleId:target.moduleId,tool:target.tool}]);
+    return {runId:'r',contextId:'c',active:true,status:'queued'};
+   }
+   return {run:{runId:'r',contextId:'c',active:true,status:'queued'},items:[],ended:false,nextCursor:null};
+  };
+  const executor=new CoreExecutor(f.journal,call,{current:()=>true,settle:async()=>{}});
+  await executor.reconcile(now);expect(f.journal.outstanding()?.key).toBe(e.key);
+  recovered=true;await executor.reconcile(now);
+  expect(f.journal.outstanding()?.status).toBe('prepared');
+  await executor.reconcile(now);
+  expect(keys).toEqual([e.key,e.key,`mind:${e.id}:deferred`]);
+  expect(f.journal.outstanding()?.runId).toBe('r');
+ }finally{f.cleanup();}
 });
 test('withdrawal before dispatch cancels without any Agent call; unknown stop keeps occupying concurrency',async()=>{
  const f=fixture();let calls=0;try{f.journal.prepare(input,now);const ex=new CoreExecutor(f.journal,async()=>{calls++;throw Error('not expected');},{current:()=>false,settle:async()=>{}});await ex.reconcile(now);expect(calls).toBe(0);expect(f.journal.outstanding()).toBeUndefined();

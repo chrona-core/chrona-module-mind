@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store as ChatStore } from '../chat/state';
-import { objectId } from '../chat/observations';
+import { Store as ChatStore } from '../chrona-module-chat/state';
+import { objectId } from '../chrona-module-chat/observations';
 import { CoreMindStore } from './core-store';
 import { CoreMindService } from './core-service';
 import { CoreSources } from './core-sources';
@@ -74,7 +74,7 @@ class Harness {
       if (target === 'modules.list') return { items: [{ id: mindIdentity.moduleId, name: 'mind', hash: mindIdentity.hash },
         { id: chatIdentity.moduleId, name: 'chat', hash: chatIdentity.hash },
         { id: providerIdentity.moduleId, name: 'offline-provider', hash: providerIdentity.hash }], nextCursor: null };
-      if (target === 'modules.describe') return { items: [{ target: 'agent.providers', description: 'Current provider availability' }], nextCursor: null };
+      if (target === 'modules.tools') return { items: [{ target: 'agent.providers', description: 'Current provider availability' }], nextCursor: null };
       if (target === 'agent.providers') return { items: [provider], nextCursor: null };
       if (typeof target !== 'string' && target.moduleId === mindIdentity.moduleId && target.tool === 'context') {
         expect(principal).toEqual(chatIdentity);
@@ -184,6 +184,77 @@ class Harness {
 }
 
 describe('acceptance scenarios 12/22: actual Chat feed joined to Mind responsibility', () => {
+  test('a later result in the original conversation reopens a permission-blocked goal for read-only reconciliation', async () => {
+    const f = new Harness(); try {
+      await f.send(); await f.sync(); f.goal();
+      const pursuit = f.pursuit;
+      f.store.update(tx => tx.put('pursuit', { ...pursuit, status: 'waiting', waitFor: 'permission' }));
+      await f.runtime.tick(true);
+      expect(f.background).toHaveLength(0);
+      f.now = new Date(Date.parse(f.now) + 2000).toISOString();
+      await f.terminal();
+      await f.runtime.tick(true);
+      const worker = f.background.find(run => String(run.args.prompt).includes('foregroundFollowUp'));
+      expect(worker).toBeDefined();
+      expect(worker!.args.prompt).toContain(f.pursuit.id);
+      expect(worker!.args.prompt).toContain(f.foreground.runId);
+      expect(worker!.args.tools).not.toContain('modules.admit');
+      expect(worker!.args.tools).not.toContainEqual({ moduleId: mindIdentity.moduleId, tool: 'delivery' });
+      expect(worker!.args.tools).not.toContainEqual({ moduleId: mindIdentity.moduleId, tool: 'delivery-prepare' });
+      expect(f.pursuit).toMatchObject({ status: 'waiting', waitFor: 'permission' });
+      expect(() => f.runtime.assertProgressStatus(worker!.runId, 'active', undefined)).toThrow('specific remaining blocker');
+      expect(() => f.runtime.assertProgressStatus(worker!.runId, 'waiting', 'verification')).not.toThrow();
+      Object.assign(worker!, { status: 'failed', active: false, ended: true });
+      await f.runtime.tick(true);
+      expect(f.pursuit).toMatchObject({ status: 'waiting', waitFor: 'permission' });
+      expect(f.pursuit.currentActor).toBeUndefined();
+      const reconciliations = f.background.filter(run => String(run.args.prompt).includes('foregroundFollowUp')).length;
+      await f.runtime.tick(true);
+      expect(f.background.filter(run => String(run.args.prompt).includes('foregroundFollowUp'))).toHaveLength(reconciliations);
+      const retry = f.runtime.view().retry.find(row => row.subject === pursuit.id);
+      expect(retry?.nextRetryAt).toBeTruthy();
+      for (const run of f.background.filter(run => run.active)) Object.assign(run, { status: 'finished', active: false, ended: true });
+      f.now = retry!.nextRetryAt!;
+      await f.runtime.tick(true);
+      const repeated = f.background.filter(run => String(run.args.prompt).includes('foregroundFollowUp'));
+      expect(repeated).toHaveLength(reconciliations + 1);
+      expect(repeated.at(-1)!.args.tools).not.toContain('modules.admit');
+    } finally { f.close(); }
+  });
+  test('a result already considered before a permission wait does not reopen work', async () => {
+    const f = new Harness(); try {
+      await f.send(); await f.sync(); f.goal(); await f.terminal();
+      const pursuit = f.pursuit;
+      f.store.update(tx => tx.put('pursuit', { ...pursuit, updatedAt: '2099-01-01T00:00:00Z', status: 'waiting', waitFor: 'permission' }));
+      await f.runtime.tick(true);
+      expect(f.runtime.journal.outstanding()?.subject).not.toBe(pursuit.id);
+    } finally { f.close(); }
+  });
+  test('another request in the same Chat conversation does not reopen a blocked pursuit', async () => {
+    const f = new Harness(); try {
+      await f.send(); await f.sync(); f.goal();
+      const pursuit = f.pursuit;
+      f.store.update(tx => tx.put('pursuit', { ...pursuit, status: 'waiting', waitFor: 'permission' }));
+      await f.terminal();
+      const result = f.store.read().evidence.find(e => e.kind === 'result' && e.actor === 'assistant')!;
+      f.store.update(tx => tx.put('evidence', { ...result, origin: { ...result.origin, parentId: 'different-request' }, occurredAt: '2099-01-01T00:00:00Z' }));
+      await f.runtime.tick(true);
+      expect(f.runtime.journal.outstanding()?.subject).not.toBe(pursuit.id);
+    } finally { f.close(); }
+  });
+  test('missing foreground status is visible as an observation gap until the feed reports the result', async () => {
+    const f = new Harness(); try {
+      await f.send(); await f.sync(); f.goal();
+      const execution = f.execution();
+      f.store.update(tx => tx.delete('evidence', execution.id));
+      await f.runtime.tick(true);
+      expect(f.background).toHaveLength(0);
+      expect(f.runtime.view().observationGaps.foreground).toEqual([{ sourceIdentity: f.evidence.sourceIdentity, conversations: 1 }]);
+      await f.terminal();
+      expect(f.runtime.view().observationGaps.foreground).toEqual([]);
+    } finally { f.close(); }
+  });
+
   for (const boundary of ['pending-send', 'active', 'terminal-unconfirmed', 'stop-unconfirmed', 'pending-control'] as const) {
     test(`${boundary} prevents Mind work; owner-confirmed terminal permits exactly one bound actor and effect`, async () => {
       const f = new Harness(); let sending: Promise<unknown> | undefined;

@@ -12,7 +12,7 @@ const owner: CoreAccess = { subject: 'owner', role: 'owner', scopes: [{}] };
 const runtime: CoreAccess = { subject: 'mind', role: 'runtime', scopes: [{}], execution: { actor: 'mind', runRef: 'run-1' } };
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
-function fixture() {
+function fixture(approveRead?: ConstructorParameters<typeof CoreApplication>[5]) {
   const directory = mkdtempSync(join(tmpdir(), 'mind-application-'));
   const store = new CoreMindStore(directory), service = new CoreMindService(store);
   let rows = [{ id: 'app-1', name: 'catalog', activeHash: 'hash-1' }, { id: 'pi-real', name: 'pi', activeHash: 'pi-hash' }, { id: 'mind-real', name: 'mind', activeHash: 'mind-hash' }];
@@ -20,9 +20,11 @@ function fixture() {
   let reply: (args: Record<string, unknown>) => Promise<unknown> = async () => ({ items: ['actual value'] });
   const call: CoreCall = async (target, args, options) => {
     if (target === 'modules.list') return { items: structuredClone(rows), nextCursor: null };
+    if (target === 'modules.describe') return { ...rows.find(row => row.id === args.moduleId), status: 'active' };
+    if (target === 'modules.tools') return { source: { hash: rows.find(row => row.id === (args.target as {moduleId:string}).moduleId)?.activeHash }, admission: { readOnly: true } };
     calls.push({ target, args: structuredClone(args), options: structuredClone(options) }); return reply(args);
   };
-  const app = new CoreApplication(directory, service, call, 'mind-real');
+  const app = new CoreApplication(directory, service, call, 'mind-real', undefined, approveRead);
   const p = service.pursue({ actionKey: 'pursue', expectedRevision: 0, expectedVisibilityRevision: 0,
     semanticKey: 'catalog', goal: 'Read the actual catalog', completionCriteria: ['Catalog result verified'], scope: { sessionId: 's1' }, reason: 'explicit-goal', evidenceRefs: [] }, owner).value!;
   const pursuit = service.claim({ actionKey: 'claim', pursuitId: p.id, expectedRevision: p.revision, expectedVisibilityRevision: 0 }, runtime).value!;
@@ -35,11 +37,80 @@ function fixture() {
       expectedRevision: pursuit.revision, expectedVisibilityRevision: 0, adapterId, params: structuredClone(grantInput.params) }) };
 }
 
+test.each(['approve', 'deny', 'version-change', 'cancel'] as const)('one-time read waits for the owner: %s', async decision => {
+  const pending = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<void>();
+  const f = fixture(async request => {
+    expect(request.title).toContain('catalog.lookup');
+    expect(JSON.parse(request.preview)).toEqual({ query: 'one', limit: 2 });
+    requested.resolve();
+    await pending.promise;
+  });
+  let active = true;
+  const deadline = Date.now() + 60_000;
+  const result = f.app.invoke({ ...f.input(''), adapterId: undefined, applicationTarget: { moduleId: 'app-1', tool: 'lookup' } },
+    runtime, new Date(deadline).toISOString(), () => { if (!active) throw new Error('Run cancelled'); });
+  await requested.promise;
+  expect(f.calls).toHaveLength(0);
+  if (decision === 'deny') {
+    pending.reject(new Error('User denied'));
+    await expect(result).rejects.toThrow('User denied');
+    expect(f.calls).toHaveLength(0);
+  } else if (decision === 'cancel') {
+    active = false;
+    pending.resolve();
+    await expect(result).rejects.toThrow('Run cancelled');
+    expect(f.calls).toHaveLength(0);
+  } else if (decision === 'version-change') {
+    f.setRows(f.rows().map(row => row.id === 'app-1' ? { ...row, activeHash: 'hash-2' } : row));
+    f.setReply(async () => { throw Object.assign(new Error('Exact target is no longer active'), { code: 'conflict' }); });
+    pending.resolve();
+    expect(await result).toMatchObject({ status: 'failed' });
+    expect(f.calls[0]?.options?.expectedTarget?.hash).toBe('hash-1');
+  } else {
+    pending.resolve();
+    expect(await result).toMatchObject({ status: 'succeeded', responseBody: { items: ['actual value'] } });
+    expect(f.calls).toHaveLength(1);
+    expect(f.calls[0]?.options?.expectedTarget?.hash).toBe('hash-1');
+    expect(f.calls[0]?.options?.timeoutMs).toBeLessThan(deadline - Date.now());
+  }
+  expect((await f.app.reviewedReads('app-1', 'hash-1'))).toEqual([]);
+});
+
+test('both read entry points reuse exact owner and built-in grants without approval', async () => {
+  const f = fixture(async () => { throw Error('Unexpected one-time approval'); });
+  f.setRows([...f.rows(), { id: 'apps-real', name: 'apps', activeHash: 'apps-hash' }]);
+  const ownerGrant = await f.app.grant(f.grantInput, owner);
+  const adapters = await f.app.list(runtime);
+  for (const adapter of [ownerGrant, ...adapters.filter(a => a.source === 'builtin')]) {
+    const input = { ...f.input(adapter.id, `adapter:${adapter.id}`), params: adapter.params };
+    const target = { moduleId: adapter.moduleId, tool: adapter.tool };
+    const explicit = await f.app.invoke(input, runtime);
+    const inferred = await f.app.invoke({ ...input, actionKey: `target:${adapter.id}`, adapterId: undefined, applicationTarget: target }, runtime);
+    expect(inferred).toMatchObject({ status: 'succeeded', adapterId: explicit.adapterId, argsDigest: explicit.argsDigest });
+  }
+  expect(f.calls).toHaveLength(6);
+});
+
+test.each([['qq','auth-verification'],['token-usage','verification-status']])('reviews %s.%s without per-call approval', async (name, tool) => {
+  const f=fixture(async()=>{throw Error('Approval must not be requested for this exact status read');});
+  f.setRows([...f.rows(),{id:'verification-app',name,activeHash:'verification-hash'}]);
+  const target={moduleId:'verification-app',tool};
+  const input={...f.input(''),adapterId:undefined,applicationTarget:target,params:{}};
+  await expect(f.app.invoke({...input,params:{extra:true}},runtime)).rejects.toThrow('Params');
+  await expect(f.app.invoke(input,owner)).rejects.toThrow('active Mind execution');
+  expect(f.calls).toHaveLength(0);
+  expect(await f.app.invoke(input,runtime)).toMatchObject({status:'succeeded'});
+  expect(f.calls[0]).toMatchObject({target,args:{},options:{expectedTarget:{moduleId:'verification-app',hash:'verification-hash'}}});
+  await expect(f.app.invoke({...input,actionKey:'wide-read',applicationTarget:{...target,tool:'overview'}},runtime,new Date(Date.now()+60_000).toISOString())).rejects.toThrow('Approval must not be requested');
+});
+
  test('owner-only exact version registration, bounded read policy, no caller or Agent claim grants authority', async () => {
   const f = fixture();
   await expect(f.app.grant({ ...f.grantInput, caller: 'owner' } as never, runtime)).rejects.toThrow('owner');
   await expect(f.app.grant({ ...f.grantInput, activeHash: 'old' }, owner)).rejects.toThrow('Exact');
-  for (const effect of ['send', 'delete', 'payment', 'publish', 'write']) await expect(f.app.grant({ ...f.grantInput, effect } as never, owner)).rejects.toThrow('read');
+  for (const effect of ['send', 'delete', 'payment', 'publish']) await expect(f.app.grant({ ...f.grantInput, effect } as never, owner)).rejects.toThrow('effect');
+  await expect(f.app.grant({ ...f.grantInput, effect:'write' }, owner)).rejects.toThrow('pursuit');
   await expect(f.app.grant({ ...f.grantInput, params: { huge: 'x'.repeat(8192) } }, owner)).rejects.toThrow('8 KiB');
   await expect(f.app.grant({ ...f.grantInput, params: { password: 'sensitive-value' } }, owner)).rejects.toThrow('Credentials');
   const a = await f.app.grant(f.grantInput, owner);
@@ -90,9 +161,9 @@ function fixture() {
   const other = await f.app.grant({ ...f.grantInput, params: { query: 'different' } }, owner);
   await expect(f.app.invoke({ ...input, adapterId: other.id, params: other.params }, runtime)).rejects.toThrow();
   expect(f.calls).toHaveLength(1);
-  expect(readFileSync(join(f.directory, 'mind-application.sqlite')).subarray(0, 15).toString()).toBe('SQLite format 3');
+  expect(readFileSync(join(f.directory, 'mind.sqlite')).subarray(0, 15).toString()).toBe('SQLite format 3');
   for (const suffix of ['', '-wal']) {
-    const bytes = readFileSync(join(f.directory, `mind-application.sqlite${suffix}`)); expect(bytes.includes(Buffer.from('very-private'))).toBe(false);
+    const bytes = readFileSync(join(f.directory, `mind.sqlite${suffix}`)); expect(bytes.includes(Buffer.from('very-private'))).toBe(false);
   }
   expect(() => f.app.readReceipt(first.ref, { subject: 'other-app', role: 'application', scopes: [{ sessionId: 's2' }] })).toThrow('scope');
  });

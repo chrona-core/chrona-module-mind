@@ -1,9 +1,10 @@
+import { tableBytes } from "./test-support/storage";
 import {test,expect} from 'bun:test';
-import {mkdirSync,mkdtempSync,readFileSync,rmSync,statSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync,statSync} from 'node:fs';
 import {join} from 'node:path';
 import {CoreMindStore,coreDigest} from './core-store';
 import {CoreMindService} from './core-service';
-import {CoreDelivery} from './core-delivery';
+import {CoreDelivery, deliveryReceiptSchema } from './core-delivery';
 import type {DeliveryPrepare,DeliveryRecord} from './core-delivery';
 import {CoreDeliveryAdmission} from './core-delivery-admission';
 import {CoreExecutionJournal,type CoreCall} from './core-execution';
@@ -18,16 +19,16 @@ function temporaryDirectory(){
 test('coordinator wait holds only original pursuit; withdrawal cleans its private payload and preserves unknown identity',()=>{
  const dir=temporaryDirectory(),store=new CoreMindStore(dir),service=new CoreMindService(store),owner:CoreAccess={subject:'owner',role:'owner',scopes:[{}]};
  const p=service.pursue({actionKey:'goal',expectedVisibilityRevision:0,expectedRevision:0,scope:{},semanticKey:'new',goal:'New capability',completionCriteria:['real outcome'],reason:'explicit-goal',evidenceRefs:[],understandingRefs:[]},owner).value as Pursuit;
- const delivery=new CoreDelivery(dir,service,async()=>{throw Error('No external call expected');},{worker:()=>undefined,verifyAdmission:async()=>{throw Error('No submission expected');}}),db=new Database(join(dir,'mind-delivery.sqlite'));
- try{const {revision,updatedAt,currentActor,...basis}=p;const r={id:'record',pursuitId:p.id,revision:p.revision-1,visibilityRevision:0,author:{moduleId:'author',hash:'a'.repeat(40)},admissionId:'admission',requestKey:'original',worker:{executionId:'e',runId:'run',actor:'mind',principal:{moduleId:'mind',hash:'b'.repeat(40)}},pursuitBasis:coreDigest(basis),materials:[{name:'calendar',materialDigest:'c'.repeat(64)}],status:'submit-unknown',withdrawn:false,receipt:null,directory:[],proof:[],payload:{criteria:['erase-me'],items:[{dir:'packages/stage/source'}]}} as unknown as DeliveryRecord;
+ const delivery=new CoreDelivery(dir,service,async()=>{throw Error('No external call expected');},{worker:()=>undefined,verifyAdmission:async()=>{throw Error('No submission expected');}}),db=new Database(join(dir,'mind.sqlite'));
+ try{const {revision:_revision,updatedAt:_updatedAt,currentActor:_currentActor,...basis}=p;const r={id:'record',pursuitId:p.id,revision:p.revision-1,visibilityRevision:0,author:{moduleId:'author',hash:'a'.repeat(64)},admissionId:'admission',requestKey:'original',worker:{executionId:'e',runId:'run',actor:'mind',principal:{moduleId:'mind',hash:'b'.repeat(64)}},pursuitBasis:coreDigest(basis),materials:[{name:'calendar',materialDigest:'c'.repeat(64)}],status:'submit-unknown',withdrawn:false,receipt:null,directory:[],proof:[],payload:{criteria:['erase-me'],items:[{dir:'packages/stage/source'}]}} as unknown as DeliveryRecord;
  db.query('INSERT INTO delivery(id,command_key,body) VALUES(?,?,?)').run(r.id,'key',JSON.stringify(r));expect(delivery.pendingFor(p.id)).toBe(true);expect(delivery.pendingFor('other')).toBe(false);
  store.update(tx=>{const m=tx.meta();m.visibilityRevision++;tx.setMeta(m);});expect(delivery.cleanupWithdrawn().deferred).toBe(0);const clean=delivery.detail(r.id,owner);expect(clean.withdrawn).toBe(true);expect(clean.payload).toBeNull();expect(clean.status).toBe('submit-unknown');expect(clean.requestKey).toBe('original');expect(delivery.pendingFor(p.id)).toBe(false);
  }finally{db.close();delivery.close();store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
 const cleanupOwner:CoreAccess={subject:'owner',role:'owner',scopes:[{}]};
-const cleanupAuthor={moduleId:'original-author',hash:'a'.repeat(40)};
-const cleanupPrincipal={moduleId:'actual-mind',hash:'b'.repeat(40)};
+const cleanupAuthor={moduleId:'original-author',hash:'a'.repeat(64)};
+const cleanupPrincipal={moduleId:'actual-mind',hash:'b'.repeat(64)};
 function deferred<T>(){
  let resolve!:(value:T)=>void,reject!:(reason:Error)=>void;
  const promise=new Promise<T>((yes,no)=>{resolve=yes;reject=no;});
@@ -40,7 +41,7 @@ function cleanupFixture(){
  let store:CoreMindStore,service:CoreMindService,journal:CoreExecutionJournal,admission:CoreDeliveryAdmission,delivery:CoreDelivery;
  const calls:{target:Parameters<CoreCall>[0];args:Record<string,unknown>;key?:string}[]=[];
  const material={name:'calendar',dir:'packages/private-calendar-stage/source',intent:{changes:['private-cleanup-intent'],preserves:[]},materialDigest:'c'.repeat(64)};
- const receipt:NonNullable<DeliveryRecord['receipt']>={receiptId:'original-receipt',admissionId:'original-admission',requestKey:'original-submit-key',submitter:cleanupAuthor,state:'pending_approval',approvalId:'approval',members:[{name:material.name,moduleId:'calendar-id',hash:'d'.repeat(40),versionId:'version',expectedActiveHash:null,materialDigest:material.materialDigest,status:'pending_review',selected:false}]};
+ const receipt:ReturnType<typeof deliveryReceiptSchema.parse>={receiptId:'original-receipt',admissionId:'original-admission',requestKey:'original-submit-key',submitter:cleanupAuthor,state:'pending_approval',approvalId:'approval',member:{name:material.name,moduleId:'calendar-id',hash:'d'.repeat(64),versionId:'version',expectedActiveHash:null,materialDigest:material.materialDigest,status:'pending_review',selected:false}};
  const call:CoreCall=async(target,args,options)=>{
   calls.push({target,args:structuredClone(args),key:options?.key});
   if(target==='modules.receipt')return structuredClone(receipt);
@@ -71,7 +72,7 @@ function cleanupFixture(){
    const prepared=await delivery.prepare(input,worker);
    expect(prepared.status).toBe('awaiting-worker-proof');
    e=journal.get(e.id);e.status='settling';e.ended=true;e.active=false;e.terminalStatus='finished';
-   const admitted=await call('modules.admit',{requestKey:'original-admit-key',submitter:cleanupAuthor,targets:[{name:material.name,moduleId:null,expectedActiveHash:null}]});
+   const admitted=await call('modules.admit',{requestKey:'original-admit-key',submitter:cleanupAuthor,target:{name:material.name,moduleId:null,expectedActiveHash:null}});
    const staged=await call({moduleId:cleanupAuthor.moduleId,tool:'stage'},{name:material.name});
    e.facts=[{runId:e.runId!,callId:'actual-admission',target:'modules.admit',moduleId:'system:modules',hash:'kernel-contract-hash',status:'succeeded',outputState:'complete',output:admitted},{runId:e.runId!,callId:'actual-stage',target:{moduleId:cleanupAuthor.moduleId,tool:'stage'},...cleanupAuthor,status:'succeeded',outputState:'complete',output:staged}];
    journal.save(e);expect(admission.capture(e)).toBe(1);expect(await delivery.capture(e)).toBe(1);
@@ -88,18 +89,18 @@ function originalIdentity(r:DeliveryRecord){
  return {id,pursuitId,author,admissionId,requestKey,worker,commandDigest,prepareDigest,materials,proof};
 }
 function pinReader(dir:string,id:string){
- const reader=new Database(join(dir,'mind-delivery.sqlite'),{readonly:true});
+ const reader=new Database(join(dir,'mind.sqlite'),{readonly:true});
  reader.exec('BEGIN');
  const row=reader.query('SELECT body FROM delivery WHERE id=?').get(id) as {body:string};
  expect(JSON.parse(row.body).payload.criteria).toEqual(['private-cleanup-criteria']);
  return reader;
 }
-function walSize(dir:string){return statSync(join(dir,'mind-delivery.sqlite-wal')).size;}
+function walSize(dir:string){return statSync(join(dir,'mind.sqlite-wal')).size;}
 function expectErased(r:DeliveryRecord,identity:ReturnType<typeof originalIdentity>){
  expect(r).toMatchObject({...identity,withdrawn:true,payload:null});
 }
 function expectPrivateBytesRemoved(dir:string){
- const bytes=readFileSync(join(dir,'mind-delivery.sqlite'));
+ const bytes=tableBytes(join(dir, "mind.sqlite"), "delivery");
  for(const value of ['private-cleanup-criteria','private-cleanup-intent','packages/private-calendar-stage/source'])expect(bytes.includes(Buffer.from(value))).toBe(false);
 }
 function observeSubmit(pending:Promise<DeliveryRecord>){
@@ -174,7 +175,7 @@ for(const outcome of ['resolved','rejected'] as const)for(const pinned of [false
    if(outcome==='rejected')f.dispatch.reject(Error('original reply lost'));else f.dispatch.resolve();
    const result=await pending;
    if(outcome==='rejected'){expect(result.error.message).toBe('original reply lost');expect(result.value).toBeNull();}
-   else{expect(result.error).toBeNull();expectErased(result.value!,identity);expect(result.value!.receipt).toEqual(f.receipt);}
+   else{expect(result.error).toBeNull();expectErased(result.value!,identity);expect(result.value!.receipt).toMatchObject({receiptId:f.receipt.receiptId,members:[f.receipt.member]});}
    if(reader){
     expect(f.delivery.cleanupWithdrawn()).toEqual({deferred:1});
     const busy=f.delivery.detail(id,cleanupOwner);expectErased(busy,identity);
@@ -186,14 +187,14 @@ for(const outcome of ['resolved','rejected'] as const)for(const pinned of [false
    const clean=f.delivery.detail(id,cleanupOwner);
    expectErased(clean,identity);expect(clean.cleanup).not.toContain('deferred');expect(clean.cleanup).toContain('content-free');
    expect(clean.status).toBe(outcome==='rejected'?'submit-unknown':'submitted');
-   expect(clean.receipt).toEqual(outcome==='rejected'?null:f.receipt);
+   if(outcome==='rejected')expect(clean.receipt).toBeNull();else expect(clean.receipt).toMatchObject({receiptId:f.receipt.receiptId,members:[f.receipt.member]});
    expect(walSize(f.dir)).toBe(0);expectPrivateBytesRemoved(f.dir);
    f.restart();expectErased(f.delivery.detail(id,cleanupOwner),identity);
    expect(f.delivery.detail(id,cleanupOwner)).toMatchObject({status:clean.status,receipt:clean.receipt,cleanup:clean.cleanup});
    expect(f.delivery.cleanupWithdrawn()).toEqual({deferred:0});
    await f.delivery.submit(id,cleanupOwner);
    const submits=f.calls.filter(c=>typeof c.target==='object'&&c.target.tool==='submit');
-   expect(submits).toEqual([{target:{moduleId:cleanupAuthor.moduleId,tool:'submit'},args:{input:JSON.stringify({admissionId:input.admissionId,requestKey:input.requestKey,items:input.items.map(({name,dir,intent})=>({name,dir,intent}))})},key:input.requestKey}]);
+   expect(submits).toEqual([{target:{moduleId:cleanupAuthor.moduleId,tool:'submit'},args:{input:{admissionId:input.admissionId,requestKey:input.requestKey,item:{name:input.items[0].name,dir:input.items[0].dir,intent:input.items[0].intent,materialDigest:input.items[0].materialDigest}}},key:input.requestKey}]);
    const queries=f.calls.filter(c=>c.target==='modules.receipt');
    expect(queries).toEqual([{target:'modules.receipt',args:outcome==='rejected'?{admissionId:input.admissionId,key:input.requestKey}:{receiptId:f.receipt.receiptId},key:undefined}]);
    expectErased(f.delivery.detail(id,cleanupOwner),identity);

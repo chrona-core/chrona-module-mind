@@ -5,11 +5,11 @@ import { join } from "node:path";
 import { CoreMindStore, evidenceId, objectRetractionId } from "./core-store";
 import { CoreMindService } from "./core-service";
 import { Database } from "bun:sqlite";
-import { Observations } from "../chat/observations";
+import { Observations } from "../chrona-module-chat/observations";
 import { CoreSources, type ResolveSource, type SourceCall, type SourceIngestor } from "./core-sources";
 import type { CoreAccess, IngestBatch } from "./core-types";
 import { z } from 'zod';
-import chatManifest from '../chat/module.json';
+import chatManifest from '../chrona-module-chat/module.json';
 
 const now = "2026-11-13T12:00:00.000Z";
 const identity = { moduleId: "actual-chat-module-id", hash: "approved-chat-hash", identityContinuityVerified: true };

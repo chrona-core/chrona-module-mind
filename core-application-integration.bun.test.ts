@@ -1,3 +1,4 @@
+import { tableBytes } from "./test-support/storage";
 import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,7 +22,8 @@ const fact = (tool: string, output: unknown, runId: string, callId = tool): Tool
 });
 const item = (value: ToolFact) => ({ kind: 'tool-result', payload: { type: 'tool-result', value } });
 
-async function fixture(reply: unknown = { departure: '09:00', arrival: '11:30', source: 'published timetable', password: 'private-fixture-value' }, overview = false) {
+async function fixture(reply: unknown = { departure: '09:00', arrival: '11:30', source: 'published timetable', password: 'private-fixture-value' }, overview = false,
+  readApproval?: ConstructorParameters<typeof CoreApplication>[6]) {
   const directory = mkdtempSync(join(tmpdir(), 'mind-app-integration-'));
   const store = new CoreMindStore(directory), service = new CoreMindService(store), workers = new CoreExecutionJournal(directory);
   const pursuit: Pursuit = { id: 'p', revision: 2, createdAt: now, updatedAt: now, visibilityRevision: 0,
@@ -34,19 +36,30 @@ async function fixture(reply: unknown = { departure: '09:00', arrival: '11:30', 
     occurredAt: now, receivedAt: now, scopeRevision: 1, visibilityRevision: 0, sourceDigest: 'original',
     content: { text: 'Read the published train timetable and give departure and arrival times, arriving before noon.', truncated: false } };
   store.update(tx => { tx.put('evidence', evidence); tx.put('pursuit', pursuit); });
-  let actualReply = reply, items: unknown[] = [], ended = false, appCalls = 0;
+  let actualReply = reply, items: unknown[] = [], ended = false, appCalls = 0, activeHash = 'reviewed-v1';
+  let dropReply = false, failBeforeDispatch = false;
+  let beforeDirectory: (() => Promise<void>) | undefined;
   const calls: Array<{ target: unknown; args: Record<string, unknown> }> = [];
   const call: CoreCall = async (target, args) => {
     calls.push({ target, args: structuredClone(args) });
-    if (target === 'modules.list') return { items: [{ id: 'trains-real', name: 'trains', activeHash: 'reviewed-v1' },
+    if (target === 'modules.list') { await beforeDirectory?.(); return { items: [{ id: 'trains-real', name: 'trains', activeHash },
+      { id: 'catalog-real', name: 'catalog', activeHash: 'catalog-v2' },
       { id: 'pi-real', name: 'pi', activeHash: 'pi-v1' }, { id: identity.moduleId, name: 'mind', activeHash: identity.hash },
-      ...(overview ? [{ id: 'apps-real', name: 'apps', activeHash: 'reviewed-apps' }] : [])], nextCursor: null };
-    if (typeof target === 'object' && (target.moduleId === 'trains-real' && target.tool === 'lookup' || overview && target.moduleId === 'apps-real' && target.tool === 'overview')) { appCalls++; return actualReply; }
+      ...(overview ? [{ id: 'apps-real', name: 'apps', activeHash: 'reviewed-apps' }] : [])], nextCursor: null }; }
+    if (target === 'modules.tools') return { source: { hash: activeHash }, admission: { readOnly: true } };
+    if (typeof target === 'object' && (target.moduleId === 'trains-real' && target.tool === 'lookup' || overview && target.moduleId === 'apps-real' && target.tool === 'overview')) {
+      if (failBeforeDispatch) { failBeforeDispatch = false; throw Error('Interrupted before kernel admission'); }
+      appCalls++;
+      if (dropReply) throw Error('Reply lost');
+      return actualReply;
+    }
+    if (typeof target === 'object' && target.moduleId === 'catalog-real' && target.tool === 'by-url') { appCalls++; return actualReply; }
     if (target === 'agent.run') return { runId: binding.runId, contextId: 'verifier-context', active: true, status: 'running' };
     if (target === 'agent.read') return { run: { runId: binding.runId, contextId: 'verifier-context', active: !ended, status: ended ? 'finished' : 'running' }, items, ended, nextCursor: null, interactions: [] };
     throw Error(`Unexpected target ${JSON.stringify(target)}`);
   };
-  let application = new CoreApplication(directory, service, call, identity.moduleId);
+  const openApplication = () => new CoreApplication(directory, service, call, identity.moduleId, undefined, undefined, readApproval);
+  let application = openApplication();
   let actions = new CoreActions(directory, service, () => application);
   const verification = new CoreVerification(directory, { store, actions, call, self: () => identity, hasActiveRun: () => false });
   const adapter = overview ? (await application.list(owner)).find(a => a.moduleId === 'apps-real')! : await application.grant({ moduleId: 'trains-real', activeHash: 'reviewed-v1', tool: 'lookup', effect: 'read', params: { route: 'one' }, description: 'Reviewed published timetable lookup; exact route' }, owner);
@@ -58,11 +71,108 @@ async function fixture(reply: unknown = { departure: '09:00', arrival: '11:30', 
   return { directory, store, service, workers, worker, verification, calls, adapter, input,
     get actions() { return actions; }, get application() { return application; }, get appCalls() { return appCalls; },
     setReply(value: unknown) { actualReply = value; },
-    reopen() { actions.close(); application.close(); application = new CoreApplication(directory, service, call, identity.moduleId); actions = new CoreActions(directory, service, () => application); },
+    setHash(value: string) { activeHash = value; },
+    dropReply() { dropReply = true; },
+    failBeforeDispatch() { failBeforeDispatch = true; },
+    beforeDirectory(callback: () => Promise<void>) { beforeDirectory = callback; },
+    reopen() { actions.close(); application.close(); application = openApplication(); actions = new CoreActions(directory, service, () => application); },
     finish(document: DocumentArtifact, receipt: unknown, altered = false) { items = [item(fact('artifact', altered ? { ...document, body: 'model invented response' } : actions.read(document.ref, verifierAccess), binding.runId)), item(fact('verdict', receipt, binding.runId))]; ended = true; },
     close() { verification.close(); workers.close(); actions.close(); application.close(); store.close(); rmSync(directory, { recursive: true, force: true }); },
   };
 }
+
+test('a reviewed identifier can pin a subsequent read to a result from the same pursuit and tool', async () => {
+  const f = await fixture(); try {
+    f.setReply({ requestId: 'first-request', execution: { active: true } });
+    const latest = await f.actions.applicationRead(f.input, workerAccess) as DocumentArtifact;
+    const exact = await f.application.grant({ moduleId: 'trains-real', activeHash: 'reviewed-v1', tool: 'lookup', effect: 'read', params: { route: 'one' },
+      requestParam: { name: 'requestId', kind: 'identifier', fromSameToolResponse: true }, description: 'Read exact request identity returned by lookup' }, owner);
+    const read = { ...f.input, actionKey: 'read-exact-request', adapterId: exact.id, fromReceipt: latest.ref, params: { route: 'one', requestId: 'first-request' } };
+    await expect(f.actions.applicationRead({ ...read, params: { route: 'one', requestId: 'different-request' } }, workerAccess)).rejects.toThrow('original response');
+    f.setReply({ requestId: 'first-request', execution: { active: false } });
+    const result = await f.actions.applicationRead(read, workerAccess) as DocumentArtifact;
+    expect(JSON.parse(result.body).response.execution.active).toBe(false);
+    const targetRead = { ...read, actionKey: 'target-exact-request', adapterId: undefined,
+      applicationTarget: { moduleId: 'trains-real', tool: 'lookup' } };
+    await expect(f.actions.applicationRead({ ...targetRead, params: { route: 'one', requestId: 'different-request' } }, workerAccess)).rejects.toThrow('original response');
+    const targetResult = await f.actions.applicationRead(targetRead, workerAccess) as DocumentArtifact;
+    expect(JSON.parse(targetResult.body).adapterId).toBe(exact.id);
+    expect(f.appCalls).toBe(3);
+  } finally { f.close(); }
+});
+
+test('revoking a read grant during directory lookup prevents target execution', async () => {
+  const f = await fixture();
+  try {
+    f.beforeDirectory(async () => { f.application.revoke(f.adapter.id, owner); });
+    const input = { ...f.input, adapterId: undefined, applicationTarget: { moduleId: 'trains-real', tool: 'lookup' } };
+    await expect(f.actions.applicationRead(input, workerAccess)).rejects.toThrow('approval');
+    expect(f.appCalls).toBe(0);
+  } finally { f.close(); }
+});
+
+test.each(['approved', 'denied', 'expired', 'paused', 'withdrawn', 'version-changed', 'reply-lost', 'before-dispatch', 'withdrawn-after-dispatch'] as const)(
+  'one-time read after Run release and restart: %s', async scenario => {
+    const clock = Date.now;
+    let time = clock();
+    Date.now = () => time;
+    let key: string | undefined;
+    let requests = 0;
+    let decision: string | undefined;
+    let originalResult: { status: string; output: unknown } | undefined;
+    const withdrawals: string[] = [];
+    const response = { departure: '09:00' };
+    const f = await fixture(response, false, {
+      async request(requestKey, request) { requests++; key = requestKey; expect(Date.parse(request.expiresAt)).toBe(time + 9 * 60_000); },
+      async withdraw(approval) { withdrawals.push(approval); },
+      async status(target, lookupKey) {
+        if (target !== 'approvals.request') return originalResult;
+        if (!key || lookupKey !== key) return undefined;
+        if (scenario === 'expired' && time > clock() + 60_000) return { status: 'failed', error: 'Approval request expired' };
+        return decision ? { status: 'succeeded', output: { decision } } : { status: 'waiting', output: { approval: 'read-approval' } };
+      },
+    });
+    try {
+      const input = { ...f.input, adapterId: undefined, applicationTarget: { moduleId: 'trains-real', tool: 'lookup' }, params: { route: 'two' } };
+      const waiting = await f.actions.applicationRead(input, workerAccess);
+      expect(waiting).toMatchObject({ status: 'unknown', reason: 'awaiting-read-approval' });
+      expect(await f.actions.applicationRead(input, workerAccess)).toEqual(waiting);
+      await expect(f.actions.applicationRead({ ...input, params: { route: 'changed' } }, workerAccess)).rejects.toThrow();
+      expect(requests).toBe(1);
+      expect(f.appCalls).toBe(0);
+      f.service.release({ actionKey: 'release-reader', pursuitId: 'p', expectedRevision: 2, expectedVisibilityRevision: 0,
+        runRef: 'worker-run', executionStopped: true, effectsReconciled: true }, verifierAccess);
+      f.reopen();
+      decision = scenario === 'denied' ? 'denied' : scenario === 'paused' || scenario === 'withdrawn' ? undefined : 'approved';
+      if (scenario === 'expired') time += 10 * 60_000;
+      if (scenario === 'version-changed') f.setHash('reviewed-v2');
+      if (scenario === 'paused') f.service.control({ kind: 'pursuit', id: 'p', operation: 'pause', actionKey: 'pause-read', expectedRevision: 3, expectedVisibilityRevision: 0 }, owner);
+      if (scenario === 'withdrawn') f.service.forget({ target: { kind: 'evidence', id: 'e' }, actionKey: 'withdraw-read', expectedVisibilityRevision: 0 }, owner);
+      if (scenario === 'reply-lost' || scenario === 'withdrawn-after-dispatch') f.dropReply();
+      if (scenario === 'before-dispatch') f.failBeforeDispatch();
+      await f.application.reconcileReadApprovals();
+      if (scenario === 'before-dispatch') { expect(f.appCalls).toBe(0); f.reopen(); }
+      if (scenario === 'reply-lost' || scenario === 'withdrawn-after-dispatch') {
+        expect(f.appCalls).toBe(1);
+        f.reopen();
+        originalResult = { status: 'succeeded', output: response };
+        if (scenario === 'withdrawn-after-dispatch') {
+          f.service.forget({ target: { kind: 'evidence', id: 'e' }, actionKey: 'withdraw-read', expectedVisibilityRevision: 0 }, owner);
+          expect(f.application.cleanupWithdrawn().deferred).toBe(1);
+        }
+      }
+      await f.application.reconcileReadApprovals();
+      await f.application.reconcileReadApprovals();
+      const succeeded = scenario === 'approved' || scenario === 'reply-lost' || scenario === 'before-dispatch';
+      expect(requests).toBe(1);
+      expect(f.appCalls).toBe(succeeded || scenario === 'withdrawn-after-dispatch' ? 1 : 0);
+      if (scenario === 'withdrawn-after-dispatch') expect(f.application.cleanupWithdrawn().deferred).toBe(0);
+      expect(withdrawals).toEqual(scenario === 'paused' || scenario === 'withdrawn' ? ['read-approval'] : []);
+      if (succeeded) expect(f.actions.list('p', owner)).toContainEqual(expect.objectContaining({ ref: waiting.ref }));
+      if (scenario === 'denied' || scenario === 'expired') expect(f.application.readApprovals('p', owner)).toContainEqual(
+        expect.objectContaining({ reason: scenario === 'denied' ? 'read-denied' : 'read-expired' }));
+    } finally { Date.now = clock; f.close(); }
+  });
 
 function candidateFor(f: Awaited<ReturnType<typeof fixture>>, document: DocumentArtifact, originalReceiptRef = document.ref) {
   const candidate = f.service.progress({ actionKey: 'progress', pursuitId: 'p', expectedRevision: 2, expectedVisibilityRevision: f.store.read().visibilityRevision,
@@ -81,6 +191,41 @@ async function prepareVerification(f: Awaited<ReturnType<typeof fixture>>, docum
       artifactRefs: [document.ref], excerpt: '"arrival":"11:30"' }] };
   return { candidate, request, input };
 }
+
+test.each([
+  ['trains-real', 'reviewed-v1', 'lookup', 'url', 'https://example.com/timetable', 'p'],
+  ['catalog-real', 'catalog-v2', 'by-url', 'query', 'https://example.org/collection', 'collection-pursuit'],
+])('reviewed read %s binds its input to the current request', async (moduleId, activeHash, tool, name, url, pursuitId) => {
+  const second = `${url}/second`;
+  const signed = `${url}?X-Amz-Signature=fixture`;
+  const response = { item: { url, title: 'Exact record' } };
+  const f = await fixture(response);
+  try {
+    const adapter = await f.application.grant({ moduleId, activeHash, tool, effect: 'read',
+      params: {}, description: 'Find the one record with the exact requested URL', requestParam: { name, kind: 'public-url' } }, owner);
+    expect(await f.application.list(workerAccess)).toContainEqual(adapter);
+    if (pursuitId !== 'p') f.store.update(tx => tx.put('pursuit', { ...tx.get('pursuit', 'p')!, id: pursuitId, semanticKey: pursuitId }));
+    const read = { ...f.input, pursuitId, adapterId: adapter.id, params: { [name]: url } };
+    await expect(f.actions.applicationRead(read, workerAccess)).rejects.toThrow('live user evidence');
+    f.store.update(tx => {
+      const e = tx.get('evidence', 'e')!;
+      tx.put('evidence', { ...e, content: { text: `核实 <${url}>、${second} 和 ${signed}`, truncated: false } });
+    });
+    await expect(f.actions.applicationRead({ ...read, params: { [name]: signed } }, workerAccess)).rejects.toThrow('public URL');
+    await expect(f.actions.applicationRead({ ...read, params: { [name]: url + '/unrelated' } }, workerAccess)).rejects.toThrow('live user evidence');
+    await expect(f.actions.applicationRead({ ...read, params: { ...read.params, category: 'Private' } }, workerAccess)).rejects.toThrow('authorization');
+    expect(f.appCalls).toBe(0);
+    const document = await f.actions.applicationRead(read, workerAccess) as DocumentArtifact;
+    expect(JSON.parse(document.body).response).toEqual(response);
+    expect(f.actions.read(document.ref, verifierAccess)).toEqual(document);
+    expect(f.appCalls).toBe(1);
+    expect(f.calls.at(-2)).toEqual({ target: { moduleId, tool }, args: { [name]: url } });
+    f.setReply({ item: { url: second } });
+    const next = await f.actions.applicationRead({ ...read, actionKey: 'read-second-url', params: { [name]: second } }, workerAccess) as DocumentArtifact;
+    expect(JSON.parse(next.body).response).toEqual({ item: { url: second } });
+    expect(f.appCalls).toBe(2);
+  } finally { f.close(); }
+});
 
 test('actual qualified app read becomes immutable sanitized artifact, independently accepted after worker terminal', async () => {
   const f = await fixture(); try {
@@ -121,7 +266,7 @@ test('persisted read replay/reopen ignores changed gateway reply and never store
     expect(await f.actions.applicationRead(f.input, workerAccess)).toEqual(original); expect(f.appCalls).toBe(1);
     expect(f.actions.list('p', owner)[0].digest).toBe(original.digest);
     f.actions.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    expect(readFileSync(join(f.directory, 'mind-artifacts.sqlite')).includes(Buffer.from('published timetable'))).toBe(false);
+    expect(tableBytes(join(f.directory, "mind.sqlite"), "documents").includes(Buffer.from('published timetable'))).toBe(false);
   } finally { f.close(); }
 });
 
@@ -139,8 +284,8 @@ test.each([{ status: 'unknown' }, { approvalRequired: true }, { ok: false, error
   } finally { f.close(); }
 });
 
-test('original action and independent artifact read must exactly match persisted response; semantic needs-work remains decisive', async () => {
-  for (const mode of ['forged-original', 'forged-read', 'needs-work']) {
+test('the original action must match the persisted response and an independent needs-work verdict prevents completion', async () => {
+  for (const mode of ['forged-original', 'needs-work']) {
     const f = await fixture(); try {
       const document = await f.actions.applicationRead(f.input, workerAccess) as DocumentArtifact;
       if (mode === 'forged-original') {
@@ -150,8 +295,8 @@ test('original action and independent artifact read must exactly match persisted
       const { request, input } = await prepareVerification(f, document);
       if (mode === 'needs-work') { input.decision = 'needs-work'; input.observations[0].satisfied = false; input.observations[0].observation = 'The actual response does not meet the independent assessment of the requested timetable support.'; }
       const receipt = f.verification.verdict(input, binding);
-      f.finish(document, receipt, mode === 'forged-read'); await f.verification.reconcile(now);
-      expect(f.verification.assess(request.id).status).toBe(mode === 'forged-read' ? 'unverified' : 'needs-work');
+      f.finish(document, receipt); await f.verification.reconcile(now);
+      expect(f.verification.assess(request.id).status).toBe('needs-work');
       expect(f.verification.assess(request.id).verified).toBeUndefined(); expect(f.store.read().pursuits[0].status).toBe('active');
     } finally { f.close(); }
   }
@@ -170,7 +315,7 @@ test.each(['source', 'visibility', 'goal', 'scope'])('receipt artifact enforces 
       });
       if (mode === 'visibility') expect(f.actions.read(document.ref, verifierAccess)).toEqual(document);
       else expect(() => f.actions.read(document.ref, verifierAccess)).toThrow();
-      expect(f.verification.assess(request.id).status).toBe('invalidated');
+      expect(f.verification.assess(request.id).status).toBe(mode === 'visibility' ? 'pending' : 'invalidated');
     }
   } finally { f.close(); }
 });
@@ -204,7 +349,7 @@ test('forget cleanup removes all succeeded and unknown derived response bodies f
     expect(f.actions.applicationCleanup).toMatchObject({ scrubbed: 2, deferred: 1, checkpoint: 'complete' });
     expect(f.actions.list('p')).toEqual([]);
     for (const suffix of ['', '-wal']) {
-      const path = join(f.directory, `mind-application.sqlite${suffix}`);
+      const path = join(f.directory, `mind.sqlite${suffix}`);
       if (existsSync(path)) { const bytes = readFileSync(path); expect(bytes.includes(Buffer.from('forget-derived-fixture-marker'))).toBe(false); expect(bytes.includes(Buffer.from('forget-unknown-fixture-marker'))).toBe(false); }
     }
   } finally { f.close(); }
@@ -276,7 +421,7 @@ test('focused reviewed overview retains target records, errors and original prov
     await expect(f.actions.applicationRead({ ...input, focus: { name: 'qq' } }, workerAccess)).rejects.toThrow();
     expect(JSON.parse(f.actions.read(document.ref, owner, { full: true }).body).response).toEqual(reply);
     f.actions.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    expect(readFileSync(join(f.directory, 'mind-artifacts.sqlite')).includes(Buffer.from('desktop-source'))).toBe(false);
+    expect(tableBytes(join(f.directory, "mind.sqlite"), "documents").includes(Buffer.from('desktop-source'))).toBe(false);
   } finally { f.close(); }
 });
 

@@ -24,6 +24,10 @@ class AgentGateway {
   readonly stops: string[] = [];
   confirmStops = true;
   loseNextRunReply = false;
+  recoveringWithPendingEffects = false;
+  readonly recoveries: Record<string, unknown>[] = [];
+  readonly retiredRuns = new Set<string>();
+  readonly runCalls: string[] = [];
   constructor(directory: string) {
     this.db = new Database(join(directory, 'test-agent.sqlite'));
     this.db.exec('CREATE TABLE runs(key TEXT PRIMARY KEY, json TEXT NOT NULL)');
@@ -34,7 +38,7 @@ class AgentGateway {
   finish(id: string, status = 'finished') { const run = this.get(id); run.status = status; run.active = false; run.ended = true; this.save(run); }
   result(id: string, tool: string, output: unknown, callId = tool, status = 'succeeded') {
     const run = this.get(id), target = { moduleId: identity.moduleId, tool };
-    expect(run.args.tools as Target[]).toContainEqual(target);
+    expect(run.args.tools as Target[]).toContainEqual(expect.objectContaining(target));
     expect(run.active).toBe(true);
     const value: ToolFact = { ...identity, runId: id, callId, target, status, outputState: status === 'unknown' ? 'unknown' : 'complete', output: { json: JSON.stringify(output) } };
     run.items.push({ kind: 'tool-result', payload: { type: 'tool-result', value } });
@@ -43,9 +47,19 @@ class AgentGateway {
   }
   readonly call: CoreCall = async (target, args, options) => {
     if (target === 'modules.list') return { items: [{ id: identity.moduleId, name: 'mind' }], nextCursor: null };
-    if (target === 'modules.describe') return { items: [], nextCursor: null };
+    if (target === 'modules.tools') return { items: [], nextCursor: null };
+    if (target === 'agent.recover') {
+      this.recoveries.push(args);
+      const receipt = this.db.query('SELECT json FROM runs WHERE key=?').get(String(args.requestKey)) as { json: string } | null;
+      const run = typeof args.runId === 'string' ? this.get(args.runId) : receipt && JSON.parse(receipt.json) as Run;
+      if (!run) return { state: 'unadmitted' };
+      const ids = { runId: run.runId, contextId: run.contextId };
+      if (!this.retiredRuns.has(run.runId)) return { state: 'current', ...ids };
+      return run.active ? { state: 'pending', ...ids } : { state: 'stopped', ...ids, effectsPending: this.recoveringWithPendingEffects };
+    }
     if (target === 'agent.run') {
       expect(options?.key).toBeTruthy();
+      this.runCalls.push(options!.key!);
       const prior = this.db.query('SELECT json FROM runs WHERE key=?').get(options!.key!) as { json: string } | null;
       if (prior) { const run = JSON.parse(prior.json) as Run; expect(run.args).toEqual(args); return run; }
       expect(this.runs().filter(r => r.active)).toHaveLength(0);
@@ -57,12 +71,19 @@ class AgentGateway {
       if (this.loseNextRunReply) { this.loseNextRunReply = false; throw Error('Injected lost original run reply'); }
       return run;
     }
+    if ((target === 'agent.read' || target === 'agent.stop') && this.retiredRuns.has(String(args.runId))) {
+      throw Object.assign(Error('Agent context not found'), { code: 'not_found' });
+    }
     if (target === 'agent.read') {
       expect(args.limit).toBe(100); expect(args.waitMs).toBe(0);
       const run = this.get(String(args.runId));
-      return { run, items: run.items, ended: run.ended, nextCursor: null, interactions: [] };
+      const view = !this.confirmStops && !run.active ? { ...run, status: 'unknown', active: true, ended: false } : run;
+      return { run: view, items: run.items, ended: view.ended, nextCursor: null, interactions: [] };
     }
-    if (target === 'agent.stop') { const run = this.get(String(args.runId)); this.stops.push(run.runId); return { ...run, stopConfirmed: this.confirmStops && !run.active }; }
+    if (target === 'agent.stop') {
+      const run = this.get(String(args.runId)); this.stops.push(run.runId);
+      return { ...run, ...(!this.confirmStops && !run.active ? { status: 'unknown', active: true } : {}), stopConfirmed: this.confirmStops && !run.active };
+    }
     throw Error(`Unexpected integration gateway call ${JSON.stringify(target)}`);
   };
   close() { this.db.close(); }
@@ -75,11 +96,13 @@ class Harness {
   service!: CoreMindService;
   actions!: CoreActions;
   runtime!: CoreRuntime;
+  version = identity;
+  identityVerified = true;
   constructor() { this.open(); }
   private open() {
     this.store = new CoreMindStore(this.directory); this.service = new CoreMindService(this.store);
     this.actions = new CoreActions(this.directory, this.service);
-    this.runtime = new CoreRuntime(this.store, this.service, this.gateway.call, () => identity, this.actions);
+    this.runtime = new CoreRuntime(this.store, this.service, this.gateway.call, () => this.version, this.actions, undefined, undefined, () => this.identityVerified ? this.version : undefined);
   }
   restart() { this.runtime.close(); this.actions.close(); this.store.close(); this.open(); }
   cleanup() { this.runtime.close(); this.actions.close(); this.store.close(); this.gateway.close(); rmSync(this.directory, { recursive: true, force: true }); }
@@ -125,7 +148,7 @@ class Harness {
       expect(verifier).toBeDefined(); expect(verifier.runId).toBeTruthy();
       expect(requests.map(request => request.requestId)).toContain(verifier.subject);
       expect(accepted.has(verifier.subject)).toBe(false);
-      expect(verifier.tools).toEqual([{ moduleId: identity.moduleId, tool: 'admission-verdict' }]);
+      expect(verifier.tools).toEqual([{ moduleId: identity.moduleId, tool: 'admission-verdict', direct: true }]);
       const runs = this.gateway.runs();
       expect(runs).toHaveLength(2 + n);
       expect(new Set(runs.map(run => run.runId)).size).toBe(runs.length);
@@ -235,7 +258,7 @@ test('natural control requests stop, holds effects and survives authenticated re
     expect(f.gateway.get(verifier.runId!).contextId).not.toBe(worker.contextId);
     const prompt = String(f.gateway.get(verifier.runId!).args.prompt);
     expect(prompt).toContain('"expectedRevision":' + after.revision);
-    expect(prompt).toContain(rebased.candidateDigest);
+    expect(prompt).not.toContain(rebased.candidateDigest);
     expect(f.runtime.admission.enqueue('control', input, application)).toEqual(receipt);
     expect(() => f.runtime.admission.enqueue('control', { ...input, operation: 'end' }, application)).toThrow();
     f.restart();
@@ -265,7 +288,7 @@ test('already running artifact verifier is stopped and cannot complete ahead of 
     const { worker } = await f.discover(), { document, candidate } = f.produce(worker);
     f.gateway.finish(worker.runId); await f.runtime.tick(true);
     const verifier = f.runtime.verification.outstanding()!;
-    f.gateway.result(verifier.runId!, 'artifact', f.actions.read(document.ref));
+
     f.gateway.result(verifier.runId!, 'verdict', f.verdict(document, candidate));
     const { receipt } = pauseRequest(f), before = structuredClone(f.pursuit);
     await f.runtime.tick(true);
@@ -295,12 +318,12 @@ test('substantive goal correction invalidates a pending control rather than reba
   } finally { f.cleanup(); }
 });
 
-test('unconfirmed stop retains the original actor and occupancy even after a terminal run observation', async () => {
+test('an internal terminal run with unknown stop retains the original actor and occupancy', async () => {
   const f = new Harness(); try {
     const { worker } = await f.discover(), { receipt } = pauseRequest(f), before = structuredClone(f.pursuit);
     f.gateway.confirmStops = false; f.gateway.finish(worker.runId);
     await f.runtime.tick(true);
-    expect(f.runtime.journal.outstanding()).toMatchObject({ runId: worker.runId, ended: true, active: false, stopRequested: true, stopConfirmed: false, settled: false });
+    expect(f.runtime.journal.outstanding()).toMatchObject({ runId: worker.runId, status: 'unknown', ended: false, active: true, stopRequested: true, stopConfirmed: false, settled: false });
     expect(f.pursuit).toEqual(before);
     expect(f.runtime.admission.outstanding()).toBeUndefined();
     f.restart(); await f.runtime.tick(true);
@@ -330,6 +353,92 @@ test('unknown original effects retain occupancy and prevent actor release and ad
     expect(f.runtime.pendingControl(f.pursuit.id)).toBe(true);
     expect(f.pursuit).toEqual(before);
     expect(f.gateway.runs()).toHaveLength(4);
+  } finally { f.cleanup(); }
+});
+
+test.each(['known Run', 'lost admission reply', 'legacy Run', 'legacy lost reply'])('upgrade recovers the old Run and starts the next pursuit with %s', async scenario => {
+  const loseReply = scenario === 'lost admission reply' || scenario === 'legacy lost reply';
+  const legacy = scenario.startsWith('legacy');
+  const f = new Harness();
+  try {
+    const evidence = f.ingest('Please verify the published train timetable.');
+    const pursue = (key: string) => f.service.pursue({ actionKey: key, expectedRevision: 0, expectedVisibilityRevision: 0,
+      semanticKey: key, goal: `Verify the timetable for ${key}`, completionCriteria: [criterion], scope,
+      reason: 'explicit-goal', evidenceRefs: [evidence] }, owner).value!;
+    const first = pursue('original-work');
+    f.gateway.loseNextRunReply = loseReply;
+    await f.runtime.tick(true);
+    const execution = f.runtime.journal.outstanding()!, run = f.gateway.runs()[0];
+    expect(execution.runId).toBe(loseReply ? null : run.runId);
+    if (legacy) {
+      delete execution.principal;
+      f.runtime.journal.save(execution);
+    }
+    f.gateway.retiredRuns.add(run.runId);
+    const next = pursue('next-work');
+    f.version = { ...identity, hash: 'mind-successor' };
+    f.restart();
+    await f.runtime.tick(true);
+    expect(f.gateway.recoveries[0]).toEqual(loseReply
+      ? { ...(legacy ? {} : { sourceHash: identity.hash }), requestKey: execution.key }
+      : { runId: run.runId, contextId: run.contextId });
+    expect(f.runtime.journal.outstanding()).toMatchObject({ runId: run.runId, stopConfirmed: false });
+    expect(f.gateway.runCalls).toEqual([execution.key]);
+
+    f.gateway.recoveringWithPendingEffects = true;
+    f.gateway.finish(run.runId, 'cancelled');
+    await f.runtime.tick(true);
+    expect(f.runtime.journal.outstanding()).toMatchObject({ runId: run.runId, stopConfirmed: true, settled: false });
+    expect(f.gateway.runCalls).toEqual([execution.key]);
+
+    f.gateway.recoveringWithPendingEffects = false;
+    f.restart();
+    await f.runtime.tick(true);
+    expect(f.runtime.journal.get(execution.id)).toMatchObject({ versionRecovery: 'stopped', settled: true });
+    const interrupted = f.store.read().pursuits.find(p => p.id === first.id)!;
+    expect(interrupted).toMatchObject({ status: 'waiting', waitFor: 'user' });
+    expect(interrupted.currentActor).toBeUndefined();
+    expect(interrupted.verification).toBeUndefined();
+    expect(f.runtime.journal.outstanding()).toMatchObject({ subject: next.id, runId: f.gateway.runs()[1].runId });
+    expect(f.gateway.stops).toEqual([]);
+    expect(f.gateway.runCalls.filter(key => key === execution.key)).toHaveLength(1);
+  } finally { f.cleanup(); }
+});
+
+test('a legacy uncertain dispatch without a kernel receipt is abandoned without launching it', async () => {
+  const f = new Harness();
+  try {
+    const execution = f.runtime.journal.prepare({ purpose: 'understand', subject: 'legacy-batch', revision: 1,
+      visibilityRevision: 0, tools: [], prompt: 'previous command' }, new Date().toISOString());
+    f.runtime.journal.save({ ...execution, status: 'unknown' });
+    await f.runtime.reconcileOriginals();
+    expect(f.gateway.recoveries).toEqual([{ requestKey: execution.key }]);
+    expect(f.gateway.runCalls).toEqual([]);
+    expect(f.runtime.journal.get(execution.id)).toMatchObject({ settled: true, versionRecovery: 'unadmitted' });
+  } finally { f.cleanup(); }
+});
+
+test('startup holds a persisted terminal observation until the current version is verified', async () => {
+  const f = new Harness();
+  try {
+    const { worker } = await f.discover();
+    const execution = f.runtime.journal.outstanding()!;
+    f.gateway.finish(worker.runId);
+    f.gateway.retiredRuns.add(worker.runId);
+    f.runtime.journal.save({ ...execution, ended: true, active: false, terminalStatus: 'finished', status: 'settling' });
+    f.version = { ...identity, hash: 'mind-successor' };
+    f.identityVerified = false;
+    f.restart();
+    f.runtime.cleanupWithdrawn();
+    await f.runtime.reconcileOriginals();
+    expect(f.runtime.journal.get(execution.id).settled).toBe(false);
+    expect(f.pursuit.currentActor?.runRef).toBe(worker.runId);
+    expect(f.gateway.recoveries).toEqual([]);
+    f.identityVerified = true;
+    await f.runtime.reconcileOriginals();
+    expect(f.runtime.journal.get(execution.id)).toMatchObject({ settled: true, versionRecovery: 'stopped' });
+    expect(f.pursuit).toMatchObject({ status: 'waiting', waitFor: 'user' });
+    expect(f.pursuit.currentActor).toBeUndefined();
   } finally { f.cleanup(); }
 });
 
@@ -372,7 +481,7 @@ test('release receipt and pending control rebase recover across a crash between 
     expect(f.pursuit.revision).toBe(before.revision + 1);
     expect(f.runtime.admission.outstanding()).toBeUndefined();
     expect(f.runtime.admission.view(receipt.requestId).candidateDigest).toBe(receipt.candidateDigest);
-    f.restart(); await f.runtime.tick(true);
+    f.restart(); f.runtime.cleanupWithdrawn(); await f.runtime.tick(true);
     expect(f.pursuit.revision).toBe(before.revision + 1);
     expect(f.runtime.admission.view(receipt.requestId).candidateDigest).not.toBe(receipt.candidateDigest);
     expect(f.runtime.admission.enqueue('control', input, application)).toEqual(receipt);

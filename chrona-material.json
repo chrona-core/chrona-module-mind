@@ -1,17 +1,17 @@
 {
   "schema": 1,
   "source": [
-    "LICENSE",
-    "README.md",
+    "application-observations.ts",
+    "browser-entry.tsx",
     "build.ts",
     "bun.lock",
     "core-actions.ts",
     "core-admission-prompt.bun.test.ts",
-    "core-admission-prompt.ts",
     "core-admission.bun.test.ts",
     "core-admission.ts",
     "core-application-cleanup.bun.test.ts",
     "core-application-integration.bun.test.ts",
+    "core-application-observations.bun.test.ts",
     "core-application-projection.ts",
     "core-application.bun.test.ts",
     "core-application.ts",
@@ -33,6 +33,7 @@
     "core-execution-privacy-race.bun.test.ts",
     "core-execution.bun.test.ts",
     "core-execution.ts",
+    "core-follow-up.ts",
     "core-forget-checkpoint.bun.test.ts",
     "core-notifications.bun.test.ts",
     "core-notifications.ts",
@@ -40,7 +41,9 @@
     "core-observation.ts",
     "core-organizer.bun.test.ts",
     "core-organizer.ts",
+    "core-prompt-replay.bun.test.ts",
     "core-prompt.ts",
+    "core-pursuit-transition.ts",
     "core-reauthorization.bun.test.ts",
     "core-recovery.bun.test.ts",
     "core-recovery.ts",
@@ -61,25 +64,52 @@
     "core-verification-understanding.bun.test.ts",
     "core-verification.bun.test.ts",
     "core-verification.ts",
+    "debug-prompt.ts",
+    "DEVELOPMENT.md",
     "index.ts",
+    "LICENSE",
+    "migrate-storage.ts",
+    "mind.css",
     "module.json",
     "offline-entry.ts",
     "package.json",
+    "prompts/admission.ts",
+    "prompts/cases.ts",
+    "prompts/guidance.ts",
+    "prompts/organize.ts",
+    "prompts/replay-tools.ts",
+    "prompts/understand.ts",
+    "prompts/verify.ts",
+    "prompts/work.ts",
+    "README.md",
+    "test-support/load-workspace-host.ts",
+    "test-support/storage.ts",
+    "test-support/workspace-host.tsx",
     "test.ts",
+    "tsconfig.json",
+    "ui-views/Applications.tsx",
+    "ui-views/Deliveries.tsx",
+    "ui-views/MemoryView.tsx",
+    "ui-views/MindApp.tsx",
+    "ui-views/MindSettingsView.tsx",
+    "ui-views/OverviewAndPursuits.tsx",
+    "ui-views/PursuitDetail.tsx",
+    "ui-views/Results.tsx",
+    "ui-views/shared.tsx",
     "workspace-applications.bun.test.tsx",
     "workspace-delivery.bun.test.tsx",
-    "workspace-ui.bun.test.ts",
-    "workspace-ui.tsx",
-    "workspace.css"
+    "workspace-locale-en.json",
+    "workspace-locale.ts",
+    "workspace-ui.bun.test.ts"
   ],
   "artifacts": [
     {
-      "path": "dist/workspace.js",
-      "sha256": "425b2695b72ffc5703bf71e0748e2b96a75eaa93f6fb2fd181d6b8c8de007420"
+      "path": "dist/workspace.css",
+      "sha256": "0ce776c9fb9b98fd9652fdc2296cbfc7141a2998d9a1a7c0999feadf23b9679c"
     },
     {
-      "path": "dist/workspace.css",
-      "sha256": "b06aa1bc414eef38602957fe1a71f741efa86b0295183a7caeebde91097467ad"
+      "path": "dist/workspace.js",
+      "sha256": "57f0a45bcccd3a591b05a16fdc014376e8592e6c9e0f6560282c48fdf323c5e3"
     }
   ],
   "build": {
@@ -87,7 +117,7 @@
       "bun install --frozen-lockfile --ignore-scripts --backend=copyfile",
       "bun run build"
     ],
-    "toolchain": "bun 1.4.2 (744846f84)",
+    "toolchain": "Bun 1.4.2",
     "target": "browser JavaScript; Chrona TypeScript host"
   }
 }

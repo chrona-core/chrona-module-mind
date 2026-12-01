@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { retainedToolOutput } from '../../run-events';
-import { CoreMindStore } from './core-store';
+import { retainedToolOutput } from '../Chrona/packages/kernel/src/execution/run-events';
+import { CoreMindStore, coreDigest } from './core-store';
 import { CoreMindService } from './core-service';
 import { CoreApplication } from './core-application';
 import { CoreActions, type DocumentArtifact } from './core-actions';
@@ -40,7 +40,7 @@ function readFacts(document: DocumentArtifact): ToolFact[] {
   return facts;
 }
 
-async function fixture(kind: 'document' | 'application-read' = 'document', arrival = '11:30', body?: string) {
+async function fixture(kind: 'document' | 'application-read' = 'document', arrival = '11:30', body?: string, reuseSaved = false) {
   const directory = mkdtempSync(join(tmpdir(), 'mind-large-artifact-'));
   const store = new CoreMindStore(directory), service = new CoreMindService(store), workers = new CoreExecutionJournal(directory);
   const pursuit: Pursuit = { id: 'p', revision: 2, createdAt: now, updatedAt: now, visibilityRevision: 0,
@@ -53,7 +53,9 @@ async function fixture(kind: 'document' | 'application-read' = 'document', arriv
     content: { text: `Use the published timetable: depart 09:00, arrive ${arrival}. I need to arrive before noon.`, truncated: false } };
   store.update(tx => { tx.put('evidence', evidence); tx.put('pursuit', pursuit); });
   let items: unknown[] = [], ended = false, applicationCalls = 0, response: unknown = { notes, timetable: itinerary(arrival) };
+  let activeHash = 'trains-v1';
   const call: CoreCall = async (target, args) => {
+    if (target === 'modules.describe') return { id: 'trains-real', activeHash };
     if (target === 'modules.list') return { items: [{ id: 'trains-real', name: 'trains', activeHash: 'trains-v1' }], nextCursor: null };
     if (typeof target === 'object' && target.moduleId === 'trains-real' && target.tool === 'lookup') { applicationCalls++; return response; }
     if (target === 'agent.run') return { runId: binding.runId, contextId: 'independent-context', active: true, status: 'running' };
@@ -80,9 +82,9 @@ async function fixture(kind: 'document' | 'application-read' = 'document', arriv
   const candidate = service.progress({ actionKey: 'progress', pursuitId: 'p', expectedRevision: 2, expectedVisibilityRevision: 0,
     summary: 'Itinerary ready for assessment', artifactRefs: [document.ref], originalReceiptRef: document.ref, evidenceRefs: ['e'], desiredStatus: 'done' }, workerAccess).value!;
   const worker = { ...workers.prepare({ purpose: 'pursuit', subject: 'p', revision: 2, visibilityRevision: 0, prompt: 'Read timetable',
-    tools: ['action', 'progress'].map(tool => ({ moduleId: identity.moduleId, tool })) }, now),
+    tools: [reuseSaved ? 'artifact' : 'action', 'progress'].map(tool => ({ moduleId: identity.moduleId, tool })) }, now),
     runId: 'worker-run', contextId: 'worker-context', ended: true, active: false, status: 'finished' as const,
-    facts: [fact('action', artifactToolResult(document), 'original-action', 'worker-run'), fact('progress', { value: candidate }, 'progress', 'worker-run')] };
+    facts: [fact(reuseSaved ? 'artifact' : 'action', artifactToolResult(document, reuseSaved ? 0 : undefined), 'original-action', 'worker-run'), fact('progress', { value: candidate }, 'progress', 'worker-run')] };
   workers.save(worker);
   const verification = new CoreVerification(directory, { store, actions, call, self: () => identity, hasActiveRun: () => false });
   const request = verification.prepare(candidate.id, worker, now);
@@ -91,6 +93,7 @@ async function fixture(kind: 'document' | 'application-read' = 'document', arriv
       artifactRefs: [document.ref], excerpt: itinerary(arrival) }] };
   return { store, service, actions, workers, worker, document, candidate, request, verification, input,
     get applicationCalls() { return applicationCalls; },
+    setActiveHash(hash: string) { activeHash = hash; },
     async start() { await verification.reconcile(now); },
     async finish(receipt: VerdictReceipt, reads = readFacts(actions.read(document.ref, reader))) {
       expect(reads.length + 1).toBeLessThanOrEqual(60);
@@ -101,6 +104,27 @@ async function fixture(kind: 'document' | 'application-read' = 'document', arriv
     close() { verification.close(); workers.close(); actions.close(); application.close(); store.close(); rmSync(directory, { recursive: true, force: true }); },
   };
 }
+
+test('owner assertions use the original persisted read, and reject mismatches, unknown effects and withdrawal', async () => {
+  const f = await fixture('application-read');
+  try {
+    const setAssertion = (equals: string) => f.store.update(tx => {
+      const pursuit = tx.get('pursuit', 'p')!;
+      pursuit.resultAssertions = [{ moduleId: 'trains-real', tool: 'lookup', argsDigest: coreDigest({}), path: ['timetable'], equals }];
+      tx.put('pursuit', pursuit);
+    });
+    setAssertion(itinerary('13:30'));
+    expect(await f.verification.checkAssertions(f.candidate.id, f.worker)).toBe(false);
+    setAssertion(itinerary('11:30'));
+    expect(await f.verification.checkAssertions(f.candidate.id, f.worker)).toMatchObject({ criteriaSatisfied: true, originalReceiptRef: f.document.ref });
+    f.setActiveHash('trains-v2');
+    expect(await f.verification.checkAssertions(f.candidate.id, f.worker)).toBe(false);
+    f.setActiveHash('trains-v1');
+    await expect(f.verification.checkAssertions(f.candidate.id, { ...f.worker, facts: [...f.worker.facts, { ...f.worker.facts[0]!, status: 'unknown' }] })).rejects.toThrow('terminal');
+    f.store.update(tx => { const evidence = tx.get('evidence', 'e')!; tx.put('evidence', { ...evidence, retractedAt: now }); });
+    await expect(f.verification.checkAssertions(f.candidate.id, f.worker)).rejects.toThrow('withdrawn');
+  } finally { f.close(); }
+});
 
 test.each(['document', 'application-read'] as const)('persisted >37KB Unicode %s verifies only after every retained chunk and criterion verdict', async kind => {
   const f = await fixture(kind); try {
@@ -131,6 +155,18 @@ test('the full 150000-character action capacity survives control escaping and Un
     expect(reads.every(r => r.outputState === 'complete')).toBe(true);
     for (const offset of [-1, 1.5, NaN, Infinity, body.length, 2048]) expect(() => artifactToolResult(f.document, offset)).toThrow('complete character');
     await f.start(); await f.finish(f.verification.verdict(f.input, binding), reads);
+    expect(f.verification.assess(f.request.id).status).toBe('accepted');
+  } finally { f.close(); }
+});
+
+test.each([false, true])('an exact offset-zero read verifies a short document (reused: %s)', async reuseSaved => {
+  const f = await fixture('document', '11:30', itinerary('11:30'), reuseSaved);
+  try {
+    await f.start();
+    const read = artifactToolResult(f.document, 0) as ArtifactChunk;
+    expect(read.nextOffset).toBeNull();
+    const observations = f.input.observations.map(({ criterion, excerpt, ...observation }) => observation);
+    await f.finish(f.verification.verdict({ ...f.input, observations }, binding), [fact('artifact', read, 'offset-zero')]);
     expect(f.verification.assess(f.request.id).status).toBe('accepted');
   } finally { f.close(); }
 });
@@ -197,6 +233,19 @@ test('candidate admission accounts for the whole artifact set and verdict within
     f.worker.facts.push(fact('action', artifactToolResult(extra), 'extra-action', 'worker-run'), fact('progress', { value: candidate }, 'extra-progress', 'worker-run'));
     expect(readFacts(f.document).length + readFacts(extra).length + 1).toBeGreaterThan(60);
     expect(() => f.verification.prepare(candidate.id, f.worker, now)).toThrow('60 tool-call budget');
+  } finally { f.close(); }
+});
+
+test('a successor can cite an existing document without duplicating its tool read', async () => {
+  const f = await fixture(); try {
+    await f.start();
+    await f.finish(f.verification.verdict(f.input, binding));
+    const candidate = f.service.progress({ actionKey: 'successor-progress', pursuitId: 'p', expectedRevision: 2, expectedVisibilityRevision: 0,
+      summary: 'Use the saved timetable', artifactRefs: [f.document.ref], originalReceiptRef: f.document.ref, evidenceRefs: ['e'], desiredStatus: 'done' }, workerAccess).value!;
+    const createdAt = new Date(Date.parse(f.document.createdAt) + 1).toISOString();
+    const worker = { ...f.worker, createdAt, facts: [fact('progress', { value: candidate }, 'successor-progress', 'worker-run')] };
+    const request = f.verification.prepare(candidate.id, worker, now);
+    expect(request.artifacts).toEqual([{ ref: f.document.ref, digest: f.document.digest }]);
   } finally { f.close(); }
 });
 

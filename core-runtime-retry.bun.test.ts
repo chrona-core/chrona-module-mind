@@ -5,15 +5,18 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {CoreMindStore} from './core-store';
 import {CoreMindService} from './core-service';
-import {CoreActions} from './core-actions';
+import {syncFollowUps} from './core-follow-up';
+import {CoreActions, type DocumentArtifact} from './core-actions';
+import {CoreApplication} from './core-application';
 import {CoreRuntime,RUNTIME_ACCESS,type RuntimeHooks} from './core-runtime';
 import {readCapabilities,selectMindTools} from './core-capabilities';
 import {mindPromptDelivery,type DeliveryOutcome} from './core-prompt';
-import {publicSystemTools} from '../../system/tool-contract-declarations';
+import {publicSystemTools} from '../Chrona/packages/kernel/src/system/tool-contract-declarations';
 import {CoreObservationCoordinator} from './core-observation';
+import {ingestApplicationOperation} from './core-sources';
 import type {CoreAccess} from './core-types';
 import type {CoreCall,CoreExecutionJournal,Execution,ToolFact} from './core-execution';
-import {assertExplicitRetryIssuesFreshAttempt,assertPoisonedHeadDoesNotStarveTail,assertTerminalRecordsReleaseQuota} from '../../__testing__/state-machine-invariants';
+import {assertExplicitRetryIssuesFreshAttempt,assertPoisonedHeadDoesNotStarveTail,assertTerminalRecordsReleaseQuota} from '../Chrona/packages/kernel/src/__testing__/state-machine-invariants';
 
 const identity={moduleId:'mind-retry',hash:'v1'};
 const owner:CoreAccess={subject:'authenticated-owner',role:'owner',scopes:[{}]};
@@ -25,10 +28,15 @@ class Fixture {
  failDescription=false;obsoleteContext=false;holdDirectory?:Promise<void>;directoryPages=1;
  selected='';store!:CoreMindStore;service!:CoreMindService;actions!:CoreActions;runtime!:CoreRuntime;
  directorySnapshot?:Awaited<ReturnType<typeof readCapabilities>>;
+ private application?:CoreApplication;
+ lookup={execution:{active:true},unrelatedRevision:1};lookupUnavailable=false;
+ tokenHash?:string;tokenReads=0;tokenCompletedAt='2026-11-13T09:59:00.000Z';
+ lookupPublished=false; writes:string[]=[]; writeOutcome:'pending'|'succeeded'='pending'; wrongWriteReceipt=false;
+ applicationAdapter(){return this.application??=new CoreApplication(this.directory,this.service,this.call,identity.moduleId);}
  constructor(private readonly hooks:RuntimeHooks={}){this.gateway.exec('CREATE TABLE runs(key TEXT PRIMARY KEY,json TEXT NOT NULL)');this.open();}
- open(){this.store=new CoreMindStore(this.directory);this.service=new CoreMindService(this.store,{now:()=>this.now});this.actions=new CoreActions(this.directory,this.service);this.runtime=new CoreRuntime(this.store,this.service,this.call,()=>identity,this.actions,()=>this.now,this.hooks);}
- restart(){this.runtime.close();this.actions.close();this.store.close();this.open();}
- close(){this.runtime.close();this.actions.close();this.store.close();this.gateway.close();rmSync(this.directory,{recursive:true,force:true});}
+ open(){this.store=new CoreMindStore(this.directory);this.service=new CoreMindService(this.store,{now:()=>this.now});this.actions=new CoreActions(this.directory,this.service,()=>this.applicationAdapter());this.runtime=new CoreRuntime(this.store,this.service,this.call,()=>identity,this.actions,()=>this.now,this.hooks);}
+ restart(){this.runtime.close();this.actions.close();this.application?.close();this.application=undefined;this.store.close();this.open();}
+ close(){this.runtime.close();this.actions.close();this.application?.close();this.store.close();this.gateway.close();rmSync(this.directory,{recursive:true,force:true});}
  advance(ms:number){this.now=new Date(Date.parse(this.now)+ms).toISOString();}
  runs(){return (this.gateway.query('SELECT json FROM runs ORDER BY rowid').all() as {json:string}[]).map(r=>JSON.parse(r.json) as Run);}
  save(r:Run){this.gateway.query("UPDATE runs SET json=? WHERE json_extract(json,'$.runId')=?").run(JSON.stringify(r),r.runId);}
@@ -39,9 +47,27 @@ class Fixture {
  readonly call:CoreCall=async(target,args,options)=>{
   if(this.obsoleteContext&&(target==='agent.stop'||target==='agent.read'))throw Error('Obsolete context unavailable');
   if(target==='modules.list'&&this.directorySnapshot)return {items:this.directorySnapshot.modules,nextCursor:null};
-  if(target==='modules.describe'&&this.directorySnapshot)return {items:this.directorySnapshot.tools,nextCursor:null};
-  if(target==='modules.list'){this.directoryCalls++;await this.holdDirectory;const items=[{id:identity.moduleId,name:'mind',hash:identity.hash},{id:'installed-app',name:'author',hash:this.hash}];return {items:this.reverse?items.reverse():items,nextCursor:this.directoryPages>1&&!args.cursor?'page-2':null};}
-  if(target==='modules.describe'){this.directoryCalls++;if(this.failDescription)throw Error('Directory unavailable');return {items:[{target:{moduleId:'installed-app',tool:'read'},description:'Read current prepared material'}],nextCursor:null};}
+  if(target==='modules.tools'&&this.directorySnapshot)return {items:this.directorySnapshot.tools,nextCursor:null};
+  if(target==='modules.list'){this.directoryCalls++;await this.holdDirectory;const items=[{id:identity.moduleId,name:'mind',hash:identity.hash},{id:'installed-app',name:'author',hash:this.hash},{id:'request-history',name:'request-history',activeHash:'v1'}];
+   if(this.tokenHash)items.push({id:'token-app',name:'token-usage',activeHash:this.tokenHash,...{status:'active'}});
+   return {items:this.reverse?items.reverse():items,nextCursor:this.directoryPages>1&&!args.cursor?'page-2':null};}
+  if(target==='modules.tools'&&args.target&&this.tokenHash)return {source:{hash:this.tokenHash},admission:{readOnly:true}};
+  if(typeof target==='object'&&target.moduleId==='token-app'&&target.tool==='verification-status'){
+   expect(args).toEqual({});expect(options?.expectedTarget).toEqual({moduleId:'token-app',hash:this.tokenHash});this.tokenReads++;
+   return {collection:{runs:{completedAt:this.tokenCompletedAt},applications:{completedAt:this.tokenCompletedAt},timerFailed:false}};
+  }
+  if(target==='modules.tools'){this.directoryCalls++;if(this.failDescription)throw Error('Directory unavailable');return {items:[{target:{moduleId:'installed-app',tool:'read'},description:'Read current prepared material'},...(this.lookupPublished?[{target:{moduleId:'request-history',tool:'lookup'},description:'Read original request'}]:[])],nextCursor:null};}
+  if(typeof target==='object'&&target.moduleId==='request-history'&&target.tool==='lookup'){
+   expect(args).toEqual({requestId:'original'});return this.lookupUnavailable?{...this.lookup,status:'unknown'}:this.lookup;
+  }
+  if(typeof target==='object'&&target.moduleId==='request-history'&&target.tool==='archive'){
+   expect(args).toEqual({requestId:'original'});expect(options?.expectedTarget?.hash).toBe('v1');
+   this.writes.push(options!.key!);throw Error('Original write response lost');
+  }
+  if(typeof target==='object'&&target.moduleId==='request-history'&&target.tool==='archive-status'){
+   expect(args.operationKey).toBe(this.writes[0]);expect(options?.expectedTarget?.hash).toBe('v1');
+   return {operationKey:this.wrongWriteReceipt?'unrelated':args.operationKey,outcome:this.writeOutcome};
+  }
   if(target==='agent.run'){
    this.keys.push(options!.key!);const prior=this.gateway.query('SELECT json FROM runs WHERE key=?').get(options!.key!) as {json:string}|null;
    if(prior){const r=JSON.parse(prior.json) as Run;expect(r.args).toEqual(args);return r;}
@@ -54,13 +80,13 @@ class Fixture {
   if(target==='agent.stop'){const r=this.runs().find(r=>r.runId===args.runId)!;return {...r,stopConfirmed:!r.active};}
   throw Error(`Unexpected gateway call ${JSON.stringify(target)}`);
  };
- checkpoint(body:string,key:string,waitFor?:'permission'|'budget'){
+ checkpoint(body:string,key:string,waitFor?:'permission'|'budget'|'external',wakeOnResultOf?:string){
   const run=this.runs().at(-1)!,p=this.pursuit;
   const mutation={pursuitId:p.id,expectedRevision:p.revision,expectedVisibilityRevision:this.store.read().visibilityRevision};
   const access=this.runtime.accessForCaller('adapter:mind',true,run.runId);
   const document=this.actions.create({...mutation,actionKey:`${key}:document`,target:'document',arguments:{},document:{title:'Development checkpoint',body}},access);
   const candidate=this.service.progress({...mutation,actionKey:`${key}:progress`,summary:`Saved actual implementation progress: ${key}`,artifactRefs:[document.ref],originalReceiptRef:`${key}:document`,evidenceRefs:p.evidenceRefs,
-   desiredStatus:waitFor?'waiting':'active',...(waitFor?{waitFor}:{}),nextStep:'Resume /workspace/train-app/src/index.ts and fix the failing arrival-time check'},access);
+   desiredStatus:waitFor?'waiting':'active',...(waitFor?{waitFor}:{}),...(wakeOnResultOf?{wakeOnResultOf,waitReason:'Waiting for the original request result'}:{}),nextStep:'Resume /workspace/train-app/src/index.ts and fix the failing arrival-time check'},access);
   const fact:ToolFact={...identity,runId:run.runId,callId:`${key}:progress`,target:{moduleId:identity.moduleId,tool:'progress'},status:'succeeded',outputState:'complete',output:candidate};
   run.items.push({kind:'tool-result',payload:{type:'tool-result',value:fact}});this.save(run);return document;
  }
@@ -68,6 +94,300 @@ class Fixture {
   for(let i=0;i<count;i++){const e=journal.prepare({purpose,subject:`settled-${i}`,revision:0,visibilityRevision:0,prompt:'Already settled fixture run',tools:[]},this.now);e.ended=true;e.settled=true;e.status='finished';e.terminalStatus='finished';journal.save(e);}
  }
 }
+
+test('an observed file delivery problem stays visible until the owner starts it', async()=>{
+ const f=new Fixture();try{
+  f.service.ingest({sourceIdentity:'chat',epoch:'one',expectedCheckpointRevision:0,nextCursor:'2',scopeRevision:1,
+   capturedAt:f.now,coverage:{complete:true},events:[{id:'qq-message',eventId:'qq-message',cursor:'1',
+    object:{kind:'message',id:'qq-message',revision:1},kind:'message',actor:'user',scope:{sessionId:'qq-chat'},
+    origin:{rootId:'qq-chat'},occurredAt:f.now,receivedAt:f.now,scopeRevision:1,
+    content:{text:'你能给我发送过来吗',truncated:false}},
+   {id:'qq-execution',eventId:'qq-execution',cursor:'2',object:{kind:'execution',id:'qq-chat',revision:1},kind:'operation',actor:'application',
+    scope:{sessionId:'qq-chat'},origin:{rootId:'qq-chat'},occurredAt:f.now,receivedAt:f.now,scopeRevision:1,
+    content:{text:JSON.stringify({foregroundActive:false,pendingCommand:false,terminalConfirmed:true}),truncated:false}}]},RUNTIME_ACCESS);
+  await f.runtime.tick(true);
+  const reading=f.runtime.journal.outstanding()!;
+  expect(reading.purpose).toBe('understand');
+  const access=f.runtime.accessForCaller('mind-finding',true,reading.runId!);
+  const fields={actionKey:'record-delivery-gap',expectedVisibilityRevision:f.store.read().visibilityRevision,
+   semanticKey:'qq-file-delivery',goal:'配置文件还未发送到原 QQ 会话',completionCriteria:['用户在原会话收到文件'],
+   scope:{sessionId:'qq-chat'},evidenceRefs:reading.evidenceRefs!};
+  expect(()=>f.service.recordFinding(fields,access,[])).toThrow('current understanding execution');
+  const existing = f.service.pursue({ ...fields, actionKey: 'owner-started-file-check', semanticKey: 'owner-file-check',
+   goal: '核对文件已发送', expectedRevision: 0, reason: 'explicit-goal', evidenceRefs: [] }, owner).value!;
+  expect(f.service.recordFinding({ ...fields, actionKey: 'discover-started-file-check', goal: existing.goal, askInOrigin: true },
+   access, reading.evidenceRefs!).value?.id).toBe(existing.id);
+  f.selected = existing.id;
+  f.control('pause');
+  const found=f.service.recordFinding(fields,access,reading.evidenceRefs!).value!;
+  expect(found).toMatchObject({status:'candidate',paused:true,waitReason:'发现问题，等待你决定是否跟进'});
+  expect(f.service.recordFinding({...fields,actionKey:'duplicate-delivery-gap',semanticKey:'alternate-delivery-gap'},access,reading.evidenceRefs!).value?.id).toBe(found.id);
+  f.finish();await f.runtime.tick();f.restart();await f.runtime.tick();
+  expect(f.runs()).toHaveLength(1);
+  f.selected=found.id;f.control('resume');await f.runtime.tick();
+  expect(f.runs()).toHaveLength(2);
+ }finally{f.close();}
+});
+
+test.each(['start', 'pause', 'cancel', 'deadline-reply', 'late-reply', 'sharing-revoked', 'sharing-reopened', 'new-questions-disabled', 'coverage-gap', 'rejected', 'unrelated-withdrawal', 'manual-pause'] as const)('follow-up waits for an original receipt and handles %s at the deadline', async scenario => {
+ const decision = scenario === 'cancel' || scenario === 'pause' ? scenario : 'start';
+ const f = new Fixture();
+ try {
+  const scope = { sessionId: 'source-chat' };
+  f.service.ingest({ sourceIdentity: 'chat', epoch: 'one', expectedCheckpointRevision: 0, nextCursor: '1', scopeRevision: 1,
+   capturedAt: f.now, coverage: { complete: true }, events: [{ id: 'source', eventId: 'source', cursor: '1', sourceKind: 'chat',
+    object: { kind: 'message', id: 'source', revision: 1 }, kind: 'message', actor: 'user', scope: {}, origin: { rootId: scope.sessionId },
+    occurredAt: f.now, receivedAt: f.now, scopeRevision: 1, content: { text: '还没收到文件', truncated: false } }] }, RUNTIME_ACCESS);
+  const state = f.store.read();
+  expect(state.settings).toMatchObject({ followUpEnabled: false, followUpHours: 24, followUpTimeout: 'pause' });
+  f.service.settings({ actionKey: 'enable-follow-up', expectedRevision: state.settings.revision, expectedVisibilityRevision: state.visibilityRevision,
+   patch: { followUpEnabled: true, followUpHours: 1, followUpTimeout: decision } }, owner);
+  const evidenceRefs = f.store.read().evidence.map(item => item.id);
+  const current = f.store.read();
+  const pursuit = f.service.recordFinding({ askInOrigin: true, actionKey: 'follow-up-finding', expectedVisibilityRevision: current.visibilityRevision,
+   semanticKey: 'file-delivery', goal: '核对文件交付', completionCriteria: ['收到文件'], scope, evidenceRefs },
+   { ...RUNTIME_ACCESS, execution: { actor: 'understand', runRef: 'reading' } }, evidenceRefs).value!;
+  f.selected = pursuit.id;
+  let attempts = 0, phase = 'missing', sharing = true, admission = 'original-admission', pauseDuringRead = false;
+  let proof = { receipt: null as string | null, acceptedAt: null as string | null, reply: null as { value: string; receivedAt: string } | null, coveredThrough: null as string | null, coverageGap: false };
+  const call: CoreCall = async (target, args) => {
+   if (typeof target === 'object' && target.tool === 'channel-origin') {
+    if (pauseDuringRead) { pauseDuringRead = false; f.control('pause'); }
+    return sharing ? { moduleId: 'another-channel', name: 'other', admission } : null;
+   }
+   if (typeof target === 'object' && target.tool === 'follow-up-status') return { status: phase, ...proof };
+   if (typeof target === 'object' && target.tool === 'send') {
+    expect(args).toMatchObject({ session: scope.sessionId, followUpSource: 'another-channel' });
+    attempts++; phase = 'uncertain'; throw Error('send response lost');
+   }
+   throw Error('Unexpected target');
+  };
+  const tick = () => syncFollowUps(f.store, f.service, call, { chat: 'chat', notify: 'notify' }, new Date(f.now));
+  await tick(); await tick();
+  f.advance(120 * 60_000); await tick();
+  expect(f.pursuit).toMatchObject({ status: 'candidate', paused: true, followUp: { phase: 'sending' } });
+  expect(attempts).toBe(1);
+  proof = { ...proof, receipt: 'original-receipt', acceptedAt: f.now };
+  await tick();
+  expect(f.pursuit).toMatchObject({ status: 'waiting', waitFor: 'user', followUp: { phase: 'waiting' } });
+  f.restart();
+  if (scenario === 'start') {
+   const other = f.goal('independent-work');
+   await f.runtime.tick();
+   const run = f.runtime.journal.outstanding()!;
+   expect(run.subject).toBe(other.id);
+   f.finish(); await f.runtime.tick();
+   expect(f.runtime.journal.get(run.id).settled).toBe(true);
+   f.selected = pursuit.id;
+  }
+  f.advance(60 * 60_000);
+  await tick();
+  expect(f.pursuit.followUp?.phase).toBe('waiting');
+  proof.coveredThrough = scenario === 'coverage-gap' ? null : f.now;
+  proof.coverageGap = scenario === 'coverage-gap';
+  if (scenario === 'deadline-reply') proof.reply = { value: 'pause', receivedAt: f.now };
+  if (scenario === 'late-reply') proof.reply = { value: 'cancel', receivedAt: new Date(Date.parse(f.now) + 1).toISOString() };
+  if (scenario === 'sharing-revoked') sharing = false;
+  if (scenario === 'sharing-reopened') admission = 'renewed-admission';
+  if (scenario === 'new-questions-disabled') {
+   const state = f.store.read();
+   f.service.settings({ actionKey: 'disable-new-follow-ups', expectedRevision: state.settings.revision,
+    expectedVisibilityRevision: state.visibilityRevision, patch: { followUpEnabled: false } }, owner);
+   expect(f.service.followUpRoute(f.pursuit.followUp!.key!, scope.sessionId, true)).toBeDefined();
+   proof.reply = { value: 'start', receivedAt: f.now };
+  }
+  if (scenario === 'manual-pause') pauseDuringRead = true;
+  if (scenario === 'rejected') {
+   f.service.feedback({ actionKey: 'reject', expectedVisibilityRevision: current.visibilityRevision, expectedRevision: f.pursuit.revision,
+    targetKind: 'pursuit', targetId: pursuit.id, value: 'reject', scope }, owner);
+  }
+  if (scenario === 'unrelated-withdrawal') {
+   f.service.forget({ actionKey: 'forget-other', expectedVisibilityRevision: current.visibilityRevision,
+    target: { kind: 'session', sessionId: 'unrelated-session' } }, owner);
+   expect(f.store.read().visibilityRevision).toBeGreaterThan(current.visibilityRevision);
+  }
+  await Promise.all([tick(), tick()]);
+  expect(f.pursuit.followUp?.phase).toBe('closed');
+  const started = scenario === 'start' || scenario === 'late-reply' || scenario === 'unrelated-withdrawal' || scenario === 'new-questions-disabled';
+  expect(f.pursuit.paused).toBe(!started);
+  if (scenario === 'cancel') {
+   const source = { epoch: 'one', scopeRevision: 1 };
+   expect(f.service.conversationUpdates('chat', scope.sessionId, owner, source).items).toContainEqual(expect.objectContaining({
+    id: pursuit.id, status: 'ended', waitReason: '跟进已取消（原会话未回复）',
+   }));
+   expect(f.service.conversationUpdates('chat', 'other-chat', owner, source).items).toEqual([]);
+   expect(f.service.conversationUpdates('chat', scope.sessionId, owner, { ...source, scopeRevision: 2 }).items).toEqual([]);
+   expect(f.service.context({ scope }, owner).pursuits.some(item => item.id === pursuit.id)).toBe(false);
+  }
+  expect(f.pursuit.status).toBe(started ? 'active' : scenario === 'cancel' ? 'ended' : (scenario === 'sharing-revoked' || scenario === 'sharing-reopened' || scenario === 'coverage-gap') ? 'candidate' : 'waiting');
+  expect(f.pursuit.waitReason).toBe({ start: 'ready to continue', cancel: '跟进已取消（原会话未回复）', pause: '跟进已暂停（原会话未回复）', 'deadline-reply': '跟进已暂停', 'late-reply': 'ready to continue', 'sharing-revoked': '原会话已不可用，可在 Mind 决定是否跟进', 'sharing-reopened': '原会话已不可用，可在 Mind 决定是否跟进', 'new-questions-disabled': 'ready to continue', 'coverage-gap': '原会话接收记录有缺口，请在 Mind 决定是否跟进', rejected: 'suppressed by explicit user feedback', 'unrelated-withdrawal': 'ready to continue', 'manual-pause': 'paused by user' }[scenario]);
+ } finally { f.close(); }
+});
+
+test('a failed evidence understanding settles without querying pursuit approvals; new evidence progresses', async () => {
+ const calls: string[] = [];
+ const f = new Fixture({ readApprovals: id => { calls.push(id); throw Error('pursuit not found'); } });
+ try {
+  const ingest = (cursor: number, text: string) => {
+   const id = `message-${cursor}`;
+   f.service.ingest({ sourceIdentity: 'owner', epoch: 'one', expectedCheckpointRevision: cursor - 1, nextCursor: String(cursor),
+    scopeRevision: 1, capturedAt: f.now, coverage: { complete: true }, events: [{ id, eventId: id, cursor: String(cursor),
+     object: { kind: 'message', id, revision: 1 }, kind: 'message', actor: 'user', scope: {}, origin: { rootId: 'qq-thread' },
+     occurredAt: f.now, receivedAt: f.now, scopeRevision: 1, content: { text, truncated: false } }] }, RUNTIME_ACCESS);
+  };
+  ingest(1, 'Earlier request');
+  await f.runtime.tick(true);
+  const prior = f.runtime.journal.outstanding()!;
+  expect(prior.purpose).toBe('understand');
+  expect(prior.subject).toStartWith('evidence:');
+  f.finish('failed');
+  f.advance(60_000);
+  ingest(2, '你能给我发送过来吗');
+  await f.runtime.tick(true);
+  expect(f.runtime.journal.get(prior.id).settled).toBe(true);
+  expect(calls).toEqual([]);
+  expect(f.runs()).toHaveLength(2);
+  expect(f.runs()[1]?.args.prompt).toContain('你能给我发送过来吗');
+ } finally { f.close(); }
+});
+
+test('large understanding batches keep omitted evidence for a later Run and respect learning pause', async()=>{
+ const f=new Fixture();try{
+  const events=Array.from({length:25},(_,i)=>({id:`request-${i}`,eventId:`request-${i}`,cursor:String(i+1),object:{kind:'message' as const,id:`request-${i}`,revision:1},kind:'message' as const,actor:'user' as const,scope:{},origin:{rootId:`request-${i}`},occurredAt:f.now,receivedAt:f.now,scopeRevision:1,content:{text:`Request ${i} `+'x'.repeat(9000),truncated:false}}));
+  for(let i=0;i<events.length;i+=5)f.service.ingest({sourceIdentity:'owner',epoch:'one',expectedCheckpointRevision:i/5,
+   nextCursor:String(i+5),scopeRevision:1,capturedAt:f.now,coverage:{complete:true},events:events.slice(i,i+5)},RUNTIME_ACCESS);
+  const learning=(learningEnabled:boolean)=>f.service.settings({actionKey:`learning-${learningEnabled}`,expectedRevision:f.store.read().settings.revision,expectedVisibilityRevision:f.store.read().visibilityRevision,patch:{learningEnabled}},owner);
+  learning(false);await f.runtime.tick(true);expect(f.runs()).toHaveLength(0);
+  learning(true);await f.runtime.tick(true);
+  const first=f.runtime.journal.outstanding()!;
+  expect(first.purpose).toBe('understand');expect(first.evidenceRefs!.length).toBeLessThan(25);
+  expect(String(first.args.prompt).length).toBeLessThanOrEqual(200000);
+  f.finish();await f.runtime.tick(true);
+  const second=f.runtime.journal.outstanding()!;
+  expect(second.purpose).toBe('understand');expect(second.evidenceRefs!.every(id=>!first.evidenceRefs!.includes(id))).toBe(true);
+  expect(first.evidenceRefs!.length+second.evidenceRefs!.length).toBe(25);
+ }finally{f.close();}
+});
+
+test('investigation can hand evidence to a development run without a synthetic artifact',async()=>{
+ const f=new Fixture();try{
+  f.goal();await f.runtime.tick();const run=f.runs().at(-1)!,p=f.pursuit;
+  const input=f.runtime.workerMutation({pursuitId:p.id,actionKey:'build-next',nextStage:'development',summary:'The timetable needs an application change',desiredStatus:'active',nextStep:'Implement timetable lookup',artifactRefs:[],evidenceRefs:p.evidenceRefs},run.runId);
+  const receipt=f.service.progress(input as never,f.runtime.accessForCaller('adapter:mind',true,run.runId));
+  run.items.push({kind:'tool-result',payload:{type:'tool-result',value:{...identity,runId:run.runId,callId:'advance',target:{moduleId:identity.moduleId,tool:'progress'},status:'succeeded',outputState:'complete',output:receipt}}});f.save(run);
+  f.finish('finished');await f.runtime.tick();await f.runtime.tick();
+  expect(f.runs().at(-1)!.args.tools).not.toContain('modules.admit');
+ }finally{f.close();}
+});
+
+test('a durable wait wakes only for the original application operation result',async()=>{
+ const f=new Fixture();try{
+  const app={moduleId:'reporter',module:'reporter',hash:'v1'};
+  const report=(eventId:string,parentEventId?:string)=>ingestApplicationOperation(f.store,f.service,app,{eventId,operation:'Analyze request',outcome:parentEventId?'succeeded':'unknown',...(parentEventId?{parentEventId}:{})},f.now);
+  report('original');report('another');
+  const anchor=f.store.read().evidence.find(e=>e.eventId==='original')!;
+  const pursuit=f.service.pursue({actionKey:'report-goal',expectedRevision:0,expectedVisibilityRevision:f.store.read().visibilityRevision,semanticKey:'original',goal:'Check the original request result',completionCriteria:['Original request result is established'],scope:{},reason:'explicit-goal',evidenceRefs:[anchor.id]},owner).value!;
+  f.selected=pursuit.id;
+  await f.runtime.tick();
+  expect(()=>f.checkpoint('waiting','bad-anchor','external','unlinked-operation')).toThrow('original evidence reference');
+  f.checkpoint('waiting','original-wait','external',anchor.id);f.finish();
+  f.advance(1000);report('other-result','another');
+  await f.runtime.tick();
+  expect(f.pursuit).toMatchObject({waitFor:'external',wakeOnResultOf:anchor.id});
+  f.restart();await f.runtime.tick();
+  expect(f.runtime.journal.outstanding()?.subject).not.toBe(pursuit.id);
+  if(f.runtime.journal.outstanding())f.finish();
+  f.advance(1000);
+  expect(()=>ingestApplicationOperation(f.store,f.service,{moduleId:'different-app',module:'different-app',hash:'v1'},{eventId:'foreign-result',parentEventId:'original',operation:'Analyze request',outcome:'succeeded'},f.now)).toThrow('Original operation');
+  report('original-result','original');report('original-result','original');
+  await f.runtime.tick();
+  expect(f.runtime.journal.outstanding()?.subject).toBe(pursuit.id);
+  const prompt=String(f.runs().at(-1)!.args.prompt),data=JSON.parse(prompt.split('\nData:\n').at(-1)!);
+  expect(prompt).not.toContain('other-result');
+  expect(data.wakeReason).toBe('The linked original operation produced a result');
+  expect(data.originalEvidence).toContainEqual(expect.objectContaining({evidenceId:anchor.id,eventId:'original'}));
+  expect(data.resultEvidence).toContainEqual(expect.objectContaining({eventId:'original-result',origin:expect.objectContaining({parentId:'original'})}));
+  expect(()=>f.runtime.assertProgressStatus(f.runs().at(-1)!.runId,'active',undefined)).not.toThrow();
+  f.finish();await f.runtime.tick();
+  expect(f.runtime.journal.outstanding()?.subject).not.toBe(pursuit.id);
+ }finally{f.close();}
+});
+
+test('a timed check of reviewed application evidence wakes only on a decision-relevant change, across restart',async()=>{
+ const f=new Fixture();try{
+  f.goal();await f.runtime.tick();
+  const run=f.runs()[0]!,p=f.pursuit;
+  const access=f.runtime.accessForCaller('adapter:mind',true,run.runId);
+  const adapter=await f.applicationAdapter().grant({moduleId:'request-history',activeHash:'v1',tool:'lookup',effect:'read',params:{requestId:'original'},description:'Read persisted request execution state'},owner);
+  const mutation={pursuitId:p.id,expectedRevision:p.revision,expectedVisibilityRevision:0};
+  const artifact=await f.actions.applicationRead({...mutation,actionKey:'initial-read',adapterId:adapter.id,params:adapter.params},access) as DocumentArtifact;
+  const nextCheckAt='2026-11-13T10:01:00.000Z';
+  const c=f.service.progress({...mutation,actionKey:'wait-for-execution',summary:'The original execution is active',uncertainty:'When does it stop?',
+   desiredStatus:'waiting',waitFor:'external',waitReason:'The request is still executing',watchFields:['execution.active'],nextCheckAt,
+   originalReceiptRef:artifact.ref,evidenceRefs:p.evidenceRefs},access);
+  expect(c.value?.artifactRefs).toEqual([artifact.ref]);
+  run.items.push({kind:'tool-result',payload:{type:'tool-result',value:{...identity,runId:run.runId,callId:'wait',target:{moduleId:identity.moduleId,tool:'progress'},status:'succeeded',outputState:'complete',output:c}}});
+  f.save(run);f.finish();await f.runtime.tick();
+  f.restart();f.advance(60000);f.lookup.unrelatedRevision++;await f.runtime.tick();
+  expect(f.runs()).toHaveLength(1);
+  f.advance(60000);f.lookup.execution.active=false;f.lookupUnavailable=true;await f.runtime.tick();
+  expect(f.runs()).toHaveLength(1);
+  f.advance(60000);f.lookupUnavailable=false;await f.runtime.tick();
+  expect(f.runs()).toHaveLength(2);
+  expect(JSON.parse(String(f.runs()[1]!.args.prompt).split('\nData:\n').at(-1)!).applicationObservation).toEqual({receiptRef:artifact.ref,fields:['execution.active']});
+  f.finish();await f.runtime.tick();f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(2);
+ }finally{f.close();}
+});
+
+test.each(['collection','version','owner'] as const)('a Token verification wait reacts only to the expected %s condition',async(change)=>{
+ const f=new Fixture();try{
+  f.tokenHash='token-v1';f.goal();await f.runtime.tick();
+  const run=f.runs()[0]!,p=f.pursuit;
+  const access=f.runtime.accessForCaller('adapter:mind',true,run.runId);
+  const mutation={pursuitId:p.id,expectedRevision:p.revision,expectedVisibilityRevision:0};
+  const adapter=(await f.applicationAdapter().list(owner)).find(row=>row.tool==='verification-status')!;
+  const artifact=await f.actions.applicationRead({...mutation,actionKey:'token-read',adapterId:adapter.id,params:{}},access) as DocumentArtifact;
+  const c=f.service.progress({...mutation,actionKey:'wait-for-token-collection',summary:'New collection evidence is needed',desiredStatus:'waiting',
+   ...(change==='owner'?{waitFor:'user' as const}:{}),artifactRefs:[artifact.ref],originalReceiptRef:artifact.ref,evidenceRefs:p.evidenceRefs},access);
+  run.items.push({kind:'tool-result',payload:{type:'tool-result',value:{...identity,runId:run.runId,callId:'wait',target:{moduleId:identity.moduleId,tool:'progress'},status:'succeeded',outputState:'complete',output:c}}});
+  f.save(run);f.finish();await f.runtime.tick();
+  f.restart();f.advance(60000);await f.runtime.tick();
+  expect(f.runs()).toHaveLength(1);
+  const checks=f.tokenReads;
+  expect(checks).toBeGreaterThanOrEqual(change==='owner'?1:2);
+  f.advance(60000);
+  if(change==='version')f.tokenHash='token-v2';
+  else f.tokenCompletedAt=f.now;
+  await f.runtime.tick();
+  if(change==='owner'){
+   expect(f.tokenReads).toBe(1);expect(f.runs()).toHaveLength(1);return;
+  }
+  expect(f.runs()).toHaveLength(2);
+  const data=JSON.parse(String(f.runs()[1]!.args.prompt).split('\nData:\n').at(-1)!);
+  expect(data.applicationObservation.receiptRef).toBe(artifact.ref);
+  if(change==='version'){
+   expect(f.tokenReads).toBe(checks);expect(data.applicationObservation.activeHash).toBe('token-v2');
+  }else expect(data.applicationObservation.fields).toContain('collection.runs.completedAt');
+  f.finish();await f.runtime.tick();f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(2);
+ }finally{f.close();}
+});
+
+test('correcting a linked preference changes the next judgment after the original run settles',async()=>{
+ const f=new Fixture();try{
+  const preference=f.service.remember({actionKey:'preference',expectedRevision:0,expectedVisibilityRevision:0,kind:'preference',value:'Default to trains',scope:{},explicitness:'explicit',supportingRefs:[]},owner).value!;
+  const pursuit=f.service.pursue({actionKey:'preference-goal',expectedRevision:0,expectedVisibilityRevision:0,semanticKey:'trip',goal:'Plan this trip by train as a one-time exception',completionCriteria:['A train itinerary'],scope:{},reason:'explicit-goal',evidenceRefs:[],understandingRefs:[preference.id]},owner).value!;
+  await f.runtime.tick();f.finish();await f.runtime.tick();
+  expect(f.runs()).toHaveLength(1);
+  f.store.update(tx=>tx.put('pursuit',{...tx.get('pursuit',pursuit.id)!,status:'waiting',waitFor:'external',nextCheckAt:'2026-11-13T11:00:00.000Z'}));
+  f.service.control({actionKey:'correct-preference',expectedRevision:preference.revision,expectedVisibilityRevision:0,id:preference.id,kind:'understanding',operation:'correct',value:'Default to buses'},owner);
+  await f.runtime.tick();
+  expect(f.runs()).toHaveLength(2);
+  expect(f.runtime.journal.outstanding()?.subject).toBe(pursuit.id);
+  const data=JSON.parse(String(f.runs()[1]!.args.prompt).split('\nData:\n').at(-1)!);
+  expect(data.context.understandings).toContainEqual(expect.objectContaining({id:preference.id,value:'Default to buses'}));
+  expect(data.requestEvidence[0].text).toContain('one-time exception');
+ }finally{f.close();}
+});
 
 test('confirmed failed work retries twice at persisted 60s and 5m boundaries, then remains exhausted across restart',async()=>{
  const f=new Fixture();try{
@@ -83,21 +403,20 @@ test('confirmed failed work retries twice at persisted 60s and 5m boundaries, th
  }finally{f.close();}
 });
 
-for(const hold of ['none','pause','forget','unknown-effect'] as const)test(`unrelated source supersession permits bounded fresh continuation only after safe stop: ${hold}`,async()=>{
+for(const hold of ['none','pause','forget','unknown-effect'] as const)test(`unrelated source updates leave the worker running unless its own task is held: ${hold}`,async()=>{
  const f=new Fixture();try{
   f.goal();await f.runtime.tick();const original=f.runs()[0];
   for(const revision of [1,2])f.service.ingest({sourceIdentity:'other-chat',epoch:'one',expectedCheckpointRevision:revision-1,nextCursor:String(revision),scopeRevision:1,capturedAt:f.now,coverage:{complete:true},events:[{id:`execution-${revision}`,eventId:`execution-${revision}`,cursor:String(revision),object:{kind:'execution',id:'other-chat',revision},kind:'operation',actor:'application',scope:{sessionId:'other-chat'},origin:{rootId:'other-chat'},occurredAt:f.now,receivedAt:f.now,scopeRevision:1,content:{text:JSON.stringify({foregroundActive:revision===1,pendingCommand:false,terminalConfirmed:revision===2}),truncated:false}}]},RUNTIME_ACCESS);
   if(hold==='pause')f.control('pause');
   if(hold==='forget')f.service.forget({actionKey:'forget-goal-source',expectedVisibilityRevision:f.store.read().visibilityRevision,target:{kind:'evidence',id:f.pursuit.evidenceRefs[0]}},owner);
-  await f.runtime.tick();expect(f.runtime.journal.outstanding()?.stopRequested).toBe(true);expect(f.runtime.journal.outstanding()?.stopConfirmed).toBe(false);
+  await f.runtime.tick();expect(f.runtime.journal.outstanding()?.stopRequested).toBe(hold==='pause'||hold==='forget');expect(f.runtime.journal.outstanding()?.stopConfirmed).toBe(false);
   f.restart();f.advance(60000);await f.runtime.tick();expect(f.runs()).toHaveLength(1);
-  f.finish('cancelled');
+  f.finish(hold==='none'?'finished':hold==='unknown-effect'?'failed':'cancelled');
   if(hold==='unknown-effect'){const run=f.runs()[0];run.items=[{kind:'tool-result',payload:{type:'tool-result',value:{...identity,runId:run.runId,callId:'uncertain',target:{moduleId:identity.moduleId,tool:'detail'},status:'unknown',outputState:'pending'}}}];f.save(run);}
   await f.runtime.tick();expect(f.runs()).toHaveLength(1);
   f.restart();f.advance(59999);await f.runtime.tick();expect(f.runs()).toHaveLength(1);
-  f.advance(1);await f.runtime.tick();expect(f.runs()).toHaveLength(hold==='none'?2:1);
-  if(hold==='none'){expect(String(f.runs()[1].args.prompt)).toContain(`"expectedVisibilityRevision":${f.store.read().visibilityRevision}`);f.finish('failed');await f.runtime.tick();f.advance(300000);await f.runtime.tick();expect(f.runs()).toHaveLength(3);f.finish('failed');await f.runtime.tick();f.advance(86400000);f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(3);}
-  else expect(f.pursuit.status).not.toBe('done');
+  f.advance(1);await f.runtime.tick();expect(f.runs()).toHaveLength(1);
+  expect(f.pursuit.status).not.toBe('done');
   expect(f.runs()[0].runId).toBe(original.runId);
  }finally{f.close();}
 });
@@ -134,12 +453,46 @@ test('authenticated owner pause/resume deliberately retries an unchanged goal; r
  }finally{f.close();}
 });
 
-test('directory identity changes permit continuation; timestamps, order and restart do not',async()=>{
+test('directory changes wake only the pursuit waiting for the exact capability',async()=>{
  const f=new Fixture();try{
-  f.goal();await f.runtime.tick();f.finish();await f.runtime.tick();
-  f.reverse=true;f.advance(60000);f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(1);
-  f.hash='tools-v2-installed';await f.runtime.tick();expect(f.runs()).toHaveLength(1);f.advance(60000);await f.runtime.tick();expect(f.runs()).toHaveLength(2);
-  f.finish();await f.runtime.tick();f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(2);
+  f.goal();await f.runtime.tick();f.finish();await f.runtime.tick();const ordinary=f.pursuit.id;
+  f.goal('specific-tool');await f.runtime.tick();
+  const p=f.pursuit,run=f.runs().at(-1)!,access=f.runtime.accessForCaller('adapter:mind',true,run.runId);
+  const c=f.service.progress({pursuitId:p.id,expectedRevision:p.revision,expectedVisibilityRevision:0,actionKey:'wait-for-tool',
+   summary:'A lookup is needed',desiredStatus:'waiting',waitFor:'external',waitReason:'Waiting for the request lookup to become available',
+   wakeOnCapability:'request-history.lookup',artifactRefs:[],evidenceRefs:p.evidenceRefs},access);
+  run.items.push({kind:'tool-result',payload:{type:'tool-result',value:{...identity,runId:run.runId,callId:'wait',target:{moduleId:identity.moduleId,tool:'progress'},status:'succeeded',outputState:'complete',output:c}}});
+  f.save(run);f.finish();await f.runtime.tick();
+  expect(f.pursuit.capabilityWait).toEqual({target:'request-history.lookup',baseline:null});
+  f.reverse=true;f.hash='unrelated-author-version';f.advance(60000);f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(2);
+  f.lookupPublished=true;f.advance(60000);await f.runtime.tick();expect(f.runs()).toHaveLength(3);
+  expect(f.runtime.journal.outstanding()?.subject).toBe(p.id);
+  expect(String(f.runs()[2]!.args.prompt)).toContain('"capabilityObservation":"request-history.lookup"');
+  f.finish();await f.runtime.tick();f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(3);
+  expect(f.runtime.journal.all().filter(row=>row.subject===ordinary)).toHaveLength(1);
+ }finally{f.close();}
+});
+
+test('a one-use reviewed write holds its run across restart and settles only the original application receipt',async()=>{
+ const f=new Fixture();try{
+  f.goal();await f.runtime.tick();const p=f.pursuit, run=f.runs()[0]!;
+  const adapter=await f.applicationAdapter().grant({moduleId:'request-history',activeHash:'v1',tool:'archive',effect:'write',
+   pursuitId:p.id,receiptTool:'archive-status',params:{requestId:'original'},description:'Archive the exact original request'},owner);
+  const access=f.runtime.accessForCaller('adapter:mind',true,run.runId);
+  const command={pursuitId:p.id,expectedRevision:p.revision,expectedVisibilityRevision:0,actionKey:'archive-original',adapterId:adapter.id,params:adapter.params,effect:'write' as const};
+  await expect(f.actions.applicationRead({...command,effect:'read'},access)).rejects.toThrow('effect');
+  const result=await f.actions.applicationRead(command,access);
+  expect(result).toMatchObject({status:'unknown'});expect(f.writes).toEqual([result.ref]);
+  await expect(f.actions.applicationRead({...command,actionKey:'try-another-key'},access)).rejects.toThrow('one-use');
+  expect(await f.actions.applicationRead(command,access)).toMatchObject({status:'unknown'});
+  const next=f.goal('another-goal');f.finish();await f.runtime.tick();
+  expect(f.runtime.journal.outstanding()?.subject).toBe(p.id);
+  f.writeOutcome='succeeded';f.wrongWriteReceipt=true;f.restart();await f.runtime.tick();
+  expect(f.runtime.journal.outstanding()?.subject).toBe(p.id);expect(f.runs()).toHaveLength(1);
+  f.wrongWriteReceipt=false;await f.runtime.tick();expect(f.runtime.journal.outstanding()?.subject).toBe(next.id);
+  expect(f.writes).toEqual([result.ref]);
+  expect(f.actions.list(p.id).map(item=>item.ref)).toContain(result.ref);
+  expect(JSON.parse(f.actions.read(result.ref).body)).toMatchObject({kind:'application-write',response:{operationKey:result.ref,outcome:'succeeded'}});
  }finally{f.close();}
 });
 
@@ -147,7 +500,7 @@ test('throttling charges before failed dispatch, persists through restart and re
  const f=new Fixture();try{
   f.runtime.journal.db.query('UPDATE runtime_observation_budget SET credits=4').run();
   f.failDescription=true;
-  await expect(f.runtime.observe('modules.describe',{})).rejects.toThrow('Directory unavailable');
+  await expect(f.runtime.observe('modules.tools',{})).rejects.toThrow('Directory unavailable');
   expect(f.runtime.view().budget).toMatchObject({observations:1,remaining:3,observationLimit:518});
   await expect(f.runtime.observe('modules.list',{})).rejects.toThrow('budget exhausted');
   expect(f.runtime.view().budget.throttled).toBe(true);expect(f.directoryCalls).toBe(1);
@@ -159,14 +512,14 @@ test('throttling charges before failed dispatch, persists through restart and re
  }finally{f.close();}
 });
 
-test('idle capability success is reused for sixty seconds; incomplete refresh preserves prior identity and late activation resumes the goal',async()=>{
+test('idle capability success is reused for sixty seconds; incomplete refresh preserves prior identity and unrelated activation leaves the goal settled',async()=>{
  const f=new Fixture();try{
   f.goal();await f.runtime.tick();f.finish();await f.runtime.tick();const prior=f.runtime.capabilities;
   expect(f.directoryCalls).toBe(2);f.hash='late-activation';f.failDescription=true;
   f.advance(59999);await f.runtime.tick(true);expect(f.directoryCalls).toBe(2);
   f.advance(1);await f.runtime.tick();expect(f.directoryCalls).toBe(4);expect(f.runtime.capabilities).toBe(prior);expect(f.runs()).toHaveLength(1);
   f.failDescription=false;await f.runtime.tick();expect(f.directoryCalls).toBe(4);
-  f.advance(60000);await f.runtime.tick();expect(f.directoryCalls).toBe(6);expect(f.runtime.capabilities).not.toBe(prior);expect(f.runs()).toHaveLength(2);
+  f.advance(60000);await f.runtime.tick();expect(f.directoryCalls).toBe(6);expect(f.runtime.capabilities).not.toBe(prior);expect(f.runs()).toHaveLength(1);
  }finally{f.close();}
 });
 
@@ -310,6 +663,42 @@ for(const tail of ['explicit-goal','understanding','last-start-understanding'] a
   });
   expect(f.runs()).toHaveLength(1);expect(f.runtime.view().budget.opportunities).toBe(8);expect(f.runtime.lastError).toBeNull();
   if(tail==='last-start-understanding')expect(f.runtime.view().budget.starts).toBe(24);
+ }finally{f.close();}
+});
+
+test('a queued review survives an exhausted budget while an independent exact-check pursuit uses the final slot',async()=>{
+ const f=new Fixture();try{
+  const held=f.goal('held-for-review');f.control('pause','pause-held');
+  const p=f.pursuit;
+  const request=f.runtime.admission.enqueue('control',{actionKey:'resume-held',kind:'pursuit',id:held.id,operation:'resume',
+   expectedRevision:p.revision,expectedVisibilityRevision:f.store.read().visibilityRevision,evidenceRefs:p.evidenceRefs},
+  {subject:'worker',role:'runtime',scopes:[{}],execution:{actor:'mind',runRef:'source-run'}});
+  const independent=f.goal('independent-exact');
+  f.store.update(tx=>tx.put('pursuit',{...independent,resultAssertions:[{moduleId:'catalog',tool:'lookup',argsDigest:'a'.repeat(64),path:['ok'],equals:true}]}));
+  f.seed(f.runtime.journal,22);f.seed(f.runtime.admission.journal,1);
+  await f.runtime.tick();
+  expect(f.runs()).toHaveLength(1);expect(f.pursuit.currentActor?.runRef).toBe(f.runs()[0].runId);
+  f.finish();await f.runtime.tick();
+  expect(f.runtime.admission.view(request.requestId).status).toBe('pending');
+  expect(f.runtime.pendingControl(held.id)).toBe(true);
+  f.advance(86400000);await f.runtime.tick();
+  expect(f.runtime.admission.outstanding()?.subject).toBe(request.requestId);
+ }finally{f.close();}
+});
+
+test('explicit resume ignores old read denial and continues after the new approved result',async()=>{
+ const reads:{ref:string;status:string;reason?:string;expiresAt:string;revision:number;hasResult:boolean}[]=[];
+ const f=new Fixture({readApprovals:()=>reads});try{
+  f.goal();await f.runtime.tick();
+  reads.push({ref:'read-denied',status:'failed',reason:'read-denied',expiresAt:f.now,revision:f.pursuit.revision,hasResult:false});
+  f.finish();await f.runtime.tick();expect(f.runs()).toHaveLength(1);
+  f.control('resume','retry-denied-read');f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(2);
+  const read={ref:'read-approved',status:'unknown',reason:'awaiting-read-approval',expiresAt:f.now,revision:f.pursuit.revision,hasResult:false};
+  reads.push(read);
+  f.finish();await f.runtime.tick();expect(f.runs()).toHaveLength(2);
+  Object.assign(read,{status:'succeeded',reason:undefined,hasResult:true});
+  await f.runtime.tick();expect(f.runs()).toHaveLength(3);
+  expect(String(f.runs().at(-1)?.args.prompt)).toContain(read.ref);
  }finally{f.close();}
 });
 
@@ -471,7 +860,7 @@ async function largeDirectory(){
   if(tool.visibility.some(v=>v==='owner'||v==='provider'))items.push({target:`${module}.${tool.name}`,description:tool.description});
  return readCapabilities(async target=>{
   if(target==='modules.list')return {items:modules,nextCursor:null};
-  if(target==='modules.describe')return {items,nextCursor:null};
+  if(target==='modules.tools')return {items,nextCursor:null};
   throw Error(`Unexpected fixture directory call ${JSON.stringify(target)}`);
  });
 }
@@ -486,6 +875,34 @@ function deliveryOutcome(pursuitId:string,worker:DeliveryOutcome['worker']):Deli
    members:[{name:material.name,moduleId:'existing-timetable',hash:'d'.repeat(40),versionId:'candidate-version',expectedActiveHash:material.baseline.expectedActiveHash,materialDigest:material.materialDigest,status:'pending_review',selected:false}]},
   directory:[{id:'existing-timetable',name:'timetable',status:'active',activeHash:material.baseline.expectedActiveHash}]};
 }
+
+test('only a new result from the activated delivery wakes its original waiting pursuit',async()=>{
+ const deliveries:DeliveryOutcome[]=[];
+ const f=new Fixture({deliveryOutcomes:()=>deliveries});try{
+  f.goal();await f.runtime.tick(true);
+  const worker=f.runtime.journal.outstanding()!;
+  f.checkpoint('The tested update is ready','prepared','external');f.finish();await f.runtime.tick(true);
+  expect(f.pursuit.status).toBe('waiting');
+  const delivery=deliveryOutcome(f.pursuit.id,{executionId:worker.id,runId:worker.runId!,actor:'mind',principal:identity});
+  const member=delivery.receipt!.members[0]!;
+  delivery.receipt!.state='approved';member.selected=true;member.status='approved';delivery.directory[0]!.activeHash=member.hash;
+  deliveries.push(delivery);
+  const report=(moduleId:string,hash:string,eventId:string,parentEventId?:string)=>ingestApplicationOperation(f.store,f.service,
+   {moduleId,module:'timetable',hash},{eventId,operation:'Publish timetable',outcome:parentEventId?'succeeded':'unknown',...(parentEventId?{parentEventId}:{})},f.now);
+  f.advance(1000);
+  report(member.moduleId,member.expectedActiveHash!,'old-start');report(member.moduleId,member.expectedActiveHash!,'old-result','old-start');
+  report('unrelated',member.hash,'other-start');report('unrelated',member.hash,'other-result','other-start');
+  await f.runtime.tick(true);
+  expect(f.runtime.journal.outstanding()?.purpose).toBe('understand');
+  report(member.moduleId,member.hash,'fresh-start');report(member.moduleId,member.hash,'fresh-result','fresh-start');
+  f.finish();await f.runtime.tick(true);
+  expect(f.runtime.journal.outstanding()?.subject).toBe(f.pursuit.id);
+  const prompt=JSON.parse(String(f.runs().at(-1)!.args.prompt).split('\nData:\n').at(-1)!);
+  expect(prompt.pursuit.id).toBe(f.pursuit.id);
+  expect(prompt.resultEvidence).toHaveLength(1);
+  expect(JSON.stringify(prompt.resultEvidence)).toContain('fresh-result');
+ }finally{f.close();}
+});
 
 /** Reconstruct the old serialization with otherwise identical evidence, artifacts and prompt instructions. */
 function oldPromptSize(prompt:string,directory:Awaited<ReturnType<typeof readCapabilities>>,deliveries:DeliveryOutcome[],understand=false){
@@ -511,7 +928,8 @@ for(const mode of ['understand','pursuit'] as const)test(`large directory ${mode
   for(let stage=1;stage<=(mode==='understand'?1:3);stage++){
    const run=f.runs().at(-1)!,prompt=String(run.args.prompt),directory=f.runtime.capabilities!;
    const data=JSON.parse(prompt.split(mode==='understand'?'\nContext/data:\n':'\nData:\n').at(-1)!);
-   expect(run.args.tools).toEqual(selectMindTools(directory.tools,identity.moduleId,mode));
+   const selectedMode = data.stage === 'development' ? 'development' : data.stage === 'follow-up' ? 'pursuit' : mode === 'understand' ? 'understand' : 'investigation';
+   expect(run.args.tools).toEqual(selectMindTools(directory.tools,identity.moduleId,selectedMode));
    const describedTargets=[...data.capabilities.system.map((t:{target:string})=>t.target),
     ...data.capabilities.modules.flatMap((m:{moduleId:string;tools:{name:string}[]})=>m.tools.map(t=>({moduleId:m.moduleId,tool:t.name})))];
    expect(describedTargets.map(t=>JSON.stringify(t)).sort()).toEqual((run.args.tools as Parameters<CoreCall>[0][]).map(t=>JSON.stringify(t)).sort());
@@ -523,8 +941,7 @@ for(const mode of ['understand','pursuit'] as const)test(`large directory ${mode
     expect(author).toBeUndefined();expect(data.evidence.some((e:{content?:{text:string}})=>e.content?.text.includes('Preserve my saved journeys'))).toBe(true);
     expect(data.evidence.every((e:{id:string})=>!!e.id)).toBe(true);expect(data.actionInputGuide.pursue.evidenceRefs).toBeDefined();
    }else{
-    for(const tool of ['import','validate','read','stage','receipt'])expect(author.tools.some((t:{name:string})=>t.name===tool)).toBe(true);
-    expect(author.metadata.hash).toBe('a'.repeat(40));expect(author.tools.some((t:{name:string})=>t.name==='submit')).toBe(false);
+    expect(Boolean(author)).toBe(data.stage === 'development'); expect(data.stage).toBe(selectedMode === 'pursuit' ? 'follow-up' : selectedMode);
     expect(data.capabilities.modules.find((m:{moduleId:string})=>m.moduleId===identity.moduleId).tools.some((t:{name:string})=>t.name==='artifact')).toBe(true);
     expect(data.pursuit.id).toBe(f.pursuit.id);expect(data.pursuit.goal).toBe('Prepare a useful result');
     if(stage>1){
@@ -578,5 +995,91 @@ test('continuation retains older withdrawn unknown submission identities beyond 
   expect(data.continuation.deliveries).toContainEqual(expect.objectContaining({
    id:'delivery-0',status:'submit-unknown',withdrawn:true,requestKey:'original-key-0',admissionId:'admission-0'
   }));
+ }finally{f.close();}
+});
+
+
+test('worker prompt budgets recent history after the complete goal, wake reason and original evidence',async()=>{
+ let deliveries:DeliveryOutcome[]=[];
+ const f=new Fixture({deliveryOutcomes:()=>deliveries});try{
+  const pursuit=f.goal(),sourceId=pursuit.evidenceRefs[0]!;
+  const related=f.service.remember({actionKey:'related-rule',expectedRevision:0,expectedVisibilityRevision:0,
+   kind:'constraint',value:'Preserve the published timetable',scope:{},explicitness:'explicit',supportingRefs:[sourceId]},owner).value!;
+  const contextOnly=f.service.remember({actionKey:'context-only-rule',expectedRevision:0,expectedVisibilityRevision:0,
+   kind:'constraint',value:'Check the published timetable before changing a journey',scope:{},explicitness:'explicit',supportingRefs:[]},owner).value!;
+  await f.runtime.tick();
+  const firstPrompt=String(f.runs()[0]!.args.prompt),firstData=JSON.parse(firstPrompt.split('\nData:\n').at(-1)!);
+  expect(firstData.context.pursuits.map((p:{id:string})=>p.id)).not.toContain(pursuit.id);
+  expect(firstData.context.evidence.map((e:{id:string})=>e.id)).not.toContain(sourceId);
+  for(let i=0;i<5;i++){
+   f.advance(1);f.checkpoint(`Checkpoint ${i}: ${'workspace timetable implementation '.repeat(950)}`,`history-${i}`);
+  }
+  f.finish('failed');await f.runtime.tick();
+  const goal=`Verify the published timetable after the fix. ${'journey '.repeat(600)}Keep the original owner request.`;
+  const criteria=Array.from({length:18},(_,i)=>`Criterion ${i}: ${'timetable record '.repeat(365)} Preserve the original record ${i}.`);
+  f.store.update(tx=>{
+   const p=tx.get('pursuit',pursuit.id)!;
+   tx.put('pursuit',{...p,goal,completionCriteria:criteria});
+   for(const c of tx.list('candidate'))tx.put('candidate',{...c,summary:`${c.summary} ${'prior '.repeat(1200)}`});
+  });
+  f.control('resume','resume-with-history');
+  const historicalWorker={executionId:'prior',runId:'older-run',actor:'mind',principal:identity};
+  deliveries=Array.from({length:80},(_,i)=>({...deliveryOutcome(f.pursuit.id,historicalWorker),id:`large-${i}`,status:'failed',receipt:null,
+   observation:`Old delivery ${i}: ${'historical material '.repeat(550)}`}));
+  Object.assign(deliveries[0]!,{status:'submit-unknown',withdrawn:true,receipt:null,payload:null,requestKey:'old-unknown-submit'});
+  await f.runtime.tick();
+  expect(f.runs()).toHaveLength(2);
+  const run=f.runs()[1]!,prompt=String(run.args.prompt),data=JSON.parse(prompt.split('\nData:\n').at(-1)!);
+  console.info(JSON.stringify({fixture:'pursuit history packing',firstCharacters:firstPrompt.length,continuationCharacters:prompt.length}));
+  expect(run.args.tools).toEqual(f.runs()[0]!.args.tools);
+  expect(prompt.length).toBeLessThanOrEqual(200000);
+  expect(data.pursuit).toMatchObject({id:f.pursuit.id,goal,completionCriteria:criteria});
+  expect(data.wakeReason).toBe('The user resumed this pursuit');
+  expect(data.requestEvidence).toContainEqual(expect.objectContaining({evidenceId:sourceId,text:'Prepare a useful result'}));
+  expect(data.context.pursuits.map((p:{id:string})=>p.id)).not.toContain(f.pursuit.id);
+  expect(data.context.evidence.map((e:{id:string})=>e.id)).not.toContain(sourceId);
+  expect(data.context.understandings).toContainEqual(expect.objectContaining({id:related.id}));
+  expect(data.continuation.candidates[0]).toMatchObject({originalReceiptRef:'history-4:document'});
+  expect(data.continuation.artifacts[0].body).toContain('Checkpoint 4');
+  expect(data.continuation.deliveries[0]).toMatchObject({id:'large-0',status:'submit-unknown',requestKey:'old-unknown-submit'});
+  expect(data.continuation.deliveriesOmitted).toBeGreaterThan(0);
+  expect(prompt).not.toContain('Before deciding or changing this pursuit, use mind.detail');
+  expect(f.runtime.journal.outstanding()?.contextRefs).toMatchObject({
+   evidence:[sourceId,...data.context.evidence.map((e:{id:string})=>e.id)],
+   understandings:[...data.context.understandings.map((u:{id:string})=>u.id)],pursuits:[f.pursuit.id],
+  });
+  expect(data.context.understandings).toContainEqual(expect.objectContaining({id:contextOnly.id}));
+  f.service.forget({actionKey:'forget-context-only',expectedVisibilityRevision:f.store.read().visibilityRevision,
+   target:{kind:'understanding',id:contextOnly.id}},owner);
+  f.runtime.cleanupWithdrawn();
+  expect(f.runtime.journal.outstanding()).toMatchObject({args:{},stopRequested:true});
+ }finally{f.close();}
+});
+
+test('oversized required criteria are diagnosed without blocking the next pursuit',async()=>{
+ const f=new Fixture();try{
+  f.goal('oversized');f.goal('ready-after-oversized');
+  const [blocked,ready]=f.store.read().pursuits;
+  f.store.update(tx=>{tx.put('pursuit',{...blocked,completionCriteria:Array.from({length:30},(_,i)=>`${i} ${'x'.repeat(7000)}`)});});
+  await f.runtime.tick(true);
+  expect(f.runs()).toHaveLength(1);
+  expect(f.runtime.journal.outstanding()?.subject).toBe(ready.id);
+  expect(f.runtime.view().retry).toContainEqual(expect.objectContaining({subject:blocked.id,attempts:0,error:expect.stringContaining('exceed the Run prompt limit')}));
+ }finally{f.close();}
+});
+
+test('long delivery history stays inside the Run prompt limit and retains the oldest unknown receipt selector',async()=>{
+ let deliveries:DeliveryOutcome[]=[];
+ const f=new Fixture({deliveryOutcomes:()=>deliveries});try{
+  const pursuit=f.goal(), worker={executionId:'prior',runId:'prior-run',actor:'mind',principal:identity} as const;
+  deliveries=Array.from({length:220},(_,i)=>({...deliveryOutcome(pursuit.id,worker),
+   id:`delivery-${i}`,observation:'x'.repeat(24000),requestKey:`submit-${i}`,admissionId:`admission-${i}`}));
+  Object.assign(deliveries[0]!,{status:'submit-unknown',withdrawn:true,receipt:null,payload:null});
+  await f.runtime.tick(true);
+  const prompt=String(f.runs()[0]!.args.prompt);
+  expect(prompt.length).toBeLessThanOrEqual(200000);
+  const data=JSON.parse(prompt.split('\nData:\n').at(-1)!);
+  expect(data.continuation.deliveries).toHaveLength(deliveries.length);
+  expect(data.continuation.deliveries[0]).toMatchObject({status:'submit-unknown',requestKey:'submit-0',admissionId:'admission-0'});
  }finally{f.close();}
 });

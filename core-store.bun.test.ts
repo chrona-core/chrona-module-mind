@@ -42,6 +42,17 @@ function claim(service: CoreMindService, p: Pursuit) {
 }
 
 describe("Mind private core", () => {
+  test('the reporting application can cite its new session evidence before any pursuit exists', () => {
+    const { service } = setup();
+    const scope = { sessionId: 'current' };
+    ingest(service, [{ ...event('request'), origin: { rootId: 'current' }, sourceKind: 'chat' },
+      { ...event('other-session'), origin: { rootId: 'other' }, sourceKind: 'chat' }]);
+    const chat: CoreAccess = { subject: 'module:chat:active-version', role: 'application', scopes: [{}] };
+    expect(service.context({ scope }, chat).evidence).toEqual([]);
+    expect(service.context({ scope, includeEvidence: true }, chat).evidence.map(e => e.eventId)).toEqual(['request']);
+    expect(service.context({ scope, includeEvidence: true }, { ...chat, subject: 'module:other:active-version' }).evidence).toEqual([]);
+    expect(service.context({ scope: {}, includeEvidence: true }, chat).evidence).toEqual([]);
+  });
   test("autoSubmit defaults off, accepts both booleans, and persists across reopening", () => {
     const { service, directory } = setup();
     expect((service.settings(undefined, owner) as CoreSettings).autoSubmit).toBe(false);
@@ -267,18 +278,36 @@ describe("Mind private core", () => {
     expect(service.context({ scope: {} }, owner).understandings).toHaveLength(0);
   });
 
-  test("independent repetition excludes assistant suggestions and self reports; explicit ongoing goal starts immediately", () => {
+  test("one grounded observation can support an improvement; assistant output alone cannot", () => {
     const { service, store } = setup();
-    ingest(service, [event("u1"), event("u2"), { ...event("self", {}, "assistant"), origin: { rootId: "u3", pursuitId: "old-mind-work" } }]);
+    ingest(service, [event("user"), { ...event("assistant", {}, "assistant"), origin: { rootId: "old-work", pursuitId: "old-mind-work" } }]);
     const input = { actionKey: "improvement", expectedVisibilityRevision: 0, expectedRevision: 0, semanticKey: "automate", goal: "automate sorting", completionCriteria: ["works"], scope: {}, reason: "improvement" as const,
-      evidenceRefs: ["u1", "u2", "self"].map(id => evidenceId("chat", "epoch-1", id)) };
-    expect(() => service.pursue(input, unitTrustedAdmission("pursue", input, runtime))).toThrow("three independent");
-    ingest(service, [event("u3")]);
-    const improvedInput = { ...input, evidenceRefs: ["u1", "u2", "u3"].map(id => evidenceId("chat", "epoch-1", id)) };
-    const result = value(service.pursue(improvedInput, unitTrustedAdmission("pursue", improvedInput, runtime)));
-    expect(result.status).toBe("candidate");
+      evidenceRefs: [evidenceId("chat", "epoch-1", "assistant")] };
+    expect(() => service.pursue(input, unitTrustedAdmission("pursue", input, runtime))).toThrow("user evidence or an observed application operation");
+    const improvedInput = { ...input, evidenceRefs: [evidenceId("chat", "epoch-1", "user")] };
+    expect(value(service.pursue(improvedInput, unitTrustedAdmission("pursue", improvedInput, runtime))).status).toBe("candidate");
     createPursuit(service, "once-explicit");
     expect(store.read().pursuits).toHaveLength(2);
+  });
+
+  test("a foreground follow-up on the same application operations joins the active improvement", () => {
+    const { service } = setup();
+    const events = ["batch-one", "batch-two", "unrelated"].map(id => ({ ...event(id, {}, "application"), kind: "operation" as const, sourceKind: "application" as const }));
+    service.ingest({ sourceIdentity: "expense-fixture", epoch: "export", expectedCheckpointRevision: 0,
+      nextCursor: "unrelated", scopeRevision: 1, capturedAt: now, coverage: { complete: true }, events }, runtime);
+    const refs = events.map(e => evidenceId("expense-fixture", "export", e.eventId));
+    const proposal = { actionKey: "background", expectedVisibilityRevision: 0, expectedRevision: 0, semanticKey: "fix-export", goal: "Fix the missing project",
+      completionCriteria: ["All expected projects exported"], scope: {}, reason: "improvement" as const, evidenceRefs: refs.slice(0, 2) };
+    const original = claim(service, value(service.pursue(proposal, unitTrustedAdmission("pursue", proposal, runtime))));
+    const followUp = { ...proposal, actionKey: "foreground", semanticKey: "verify-next-export", goal: "Verify the next export includes the missing project",
+      evidenceRefs: [refs[1]!, refs[0]!] };
+    expect(value(service.pursue(followUp, owner))).toEqual(original);
+    const independent = { ...followUp, actionKey: "other", semanticKey: "other-incident", evidenceRefs: refs.slice(2) };
+    expect(value(service.pursue(independent, owner)).id).not.toBe(original.id);
+    ingest(service, [event("user-a"), event("user-b")]);
+    const firstRequest = { ...followUp, actionKey: "user-a", semanticKey: "compare-totals", evidenceRefs: [...followUp.evidenceRefs, evidenceId("chat", "epoch-1", "user-a")] };
+    const secondRequest = { ...followUp, actionKey: "user-b", semanticKey: "change-file-format", evidenceRefs: [...followUp.evidenceRefs, evidenceId("chat", "epoch-1", "user-b")] };
+    expect(value(service.pursue(firstRequest, owner)).id).not.toBe(value(service.pursue(secondRequest, owner)).id);
   });
 
   test("retention expires snippets and uncertainty but retains live goals and usable artifacts beyond 256 operations", () => {

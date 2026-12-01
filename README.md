@@ -4,37 +4,28 @@
 
 ## 新版可执行界面
 
-`workspace-ui.tsx` 实现 React 界面，`workspace.css` 提供限定在 `.mind-root` 内的响应式样式。`build.ts` 将 React 一并打包为自包含浏览器 ESM `dist/workspace.js` 和压缩后的 `dist/workspace.css`；无需外部运行时导入。组件不直接访问网络、模型或本机资源，通过宿主 `context.call` 使用受治理的应用工具。
+`browser-entry.tsx` 导出 Web SDK 的 `defineChronaPage` 页面，由 Web 在同一 React 树内挂载。`ui-views/` 使用 `@chrona/web-ui`，`mind.css` 由 Web 按应用和修订限定作用域。入口通过 `page-set` 注册工作台和嵌入式设置，组件通过宿主调用 Mind 工具。`mind.updated` 触发查询刷新，待办、审批和结果变化同时刷新 Today。
 
-默认导出与 Chat 的可执行组件生命周期一致：
-
-```ts
-mount(element: HTMLElement, context: {
-  props?: {
-    view?: 'overview' | 'improvements' | 'understanding' | 'settings';
-    title?: string;
-  };
-  call(tool: string, args: Record<string, unknown>): Promise<unknown>;
-}): {
-  update(nextContext): void;
-  destroy(): void;
-}
-```
-
-注册名建议 `MindWorkspace`，注册内容使用 `dist/workspace.js` 和 `dist/workspace.css`。Props schema 为 object，以上两个可选属性，`additionalProperties: false`。页面注册由入口协调层负责；本组件不会自行注册页面或修改旧 UI 接线。构建将 JS 与 CSS 总和限制为 245 KiB，为 256 KiB 的组件注册上限预留元数据空间。
+`bun run build` 使用共享 `@chrona/web-ui/build-page` 写入 `dist/workspace.js` 和 `dist/workspace.css`。浏览器依赖由 Web 的 import map 提供。开发环境中的 `bunx tsc --noEmit` 读取 `@chrona/web-ui` SDK 类型（开发目录由上层 `node_modules` 提供，Author 导出工作区由 `.chrona/web-ui` 提供）。
 
 界面包含四个入口：
 
-- **概览**：需要决定、正在改进、最近完成各展示最多三项；详细列表在“改进”。
+- **工作台**：需要决定、正在改进、最近完成各展示最多三项；详细列表在“改进”。
 - **改进**：统一管理已有应用修改和新应用制作，支持状态筛选、暂停、补充、结束；候选材料和原回执在这里审阅。
-- **理解与反馈**：检索有出处的偏好与推断，纠正、遗忘；应用反馈可以选择应用和问题页面。
+- **记忆**：检索有出处的偏好与推断，纠正、遗忘；应用反馈可以选择应用和问题页面。
 - **设置**：学习与后台范围、整理模型和主模型、预算、通知；来源和技术授权折叠展示，打开后才读取。
 
 Web 的“反馈此页”将页面实际应用、版本和路径带入 Mind，由用户填写并确认提交；不自动发送页面内容、查询参数或未发送草稿。反馈形成同一个持续改进事项；完成后的“仍未解决”重新打开原事项，保留新反馈依据。
 
+### 提示词与观测缺口
+
+Mind 的运行提示词位于 `prompts/`，按共享指导、理解、整理、工作接续、成果核验和语义准入拆分。提示词随 Mind 版本发布，不从独立中心服务读取。`bun run debug-prompt list` 列出回放场景，直接运行场景会打印最终提示词，追加 `--model provider/model` 可调用已配置 Provider 做一次隔离回放。回放工具只使用本地替身，不会调用 Mind 或修改应用。
+
+Mind 会把 Chat 前台状态分为进行中、已结束和未知。未知或持续缺失的结束信号会出现在 `health.observationGaps`，作为模块观测问题的证据。其他应用可通过 `mind.observe` 报告自己的成功、失败和未知操作，Mind 再结合用户反馈、运行状态和应用报告判断是否推进改进。
+
 ### 分级整理与应用来源
 
-`organizerModel` 配置可选整理模型（例如用户已有的 `provider/model`），`organizerProviderId` 指定可选 Provider；`mainModel/mainProviderId` 用于主工作与独立语义核对。留空沿用默认配置，不修改 Pi Profile。
+`mainModel` 和 `mainProviderId` 用于主工作和独立语义核对。留空沿用默认配置。
 
 代码先以来源事件 ID 去重并合批。用户消息与纠正直接进入主模型；整理模型仅处理应用操作记录，输出摘要、原始证据引用及 `investigate/defer/uncertain`。结果必须来自当前真实执行的成功工具回执；没有合法结果就回到主模型。暂缓批次每日复查，也可手动核对；关闭整理模型后不继续过滤。整理执行最长三分钟，未知停止仍占用原执行槽位；两类模型共用既有后台执行预算及队列，次数可见；未取得可靠计量时费用保持未知。Provider 原生权限不因工具选择缩小。
 
@@ -89,8 +80,8 @@ Agent 的 `detail` 返回成果索引。小文档的 `artifact` 直接返回正�
 ## 本地验证
 
 ```sh
-bun run packages/engine/src/modules/steward/external/mind/build.ts
-bun test packages/engine/src/modules/steward/external/mind/workspace-ui.bun.test.ts
+bun run packages/engine/src/modules/steward/applications/mind/build.ts
+bun test packages/engine/src/modules/steward/applications/mind/workspace-ui.bun.test.ts
 ```
 
 测试复用已有 Chat 的 Happy DOM 依赖；构建使用工作区已有 React 与 ReactDOM。DOM 用例验证用户可见的加载、空态、读失败恢复、Markdown/纯文本、真实文档字段、控制和反馈、遗忘确认与焦点、旧响应失效、结果未明的同键重试、确定性冲突、设置 revision、项目/会话检索、补充目标及卸载清理。其中一个用例接入临时 SQLite 的真实 Core 服务，走通提交目标、暂停、保存理解和遗忘；不调用真实模型、外部服务、账号或通知。

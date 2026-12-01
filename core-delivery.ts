@@ -15,11 +15,31 @@ const intent = z.object({
 const name = z.string().regex(/^[a-z][a-z0-9-]{1,40}$/).refine(n => !['self','core','agent'].includes(n), 'Reserved target');
 const baseline = z.object({ moduleId: id, expectedActiveHash: hash }).strict();
 const item = z.object({ name, baseline: baseline.optional(), dir: z.string().regex(/^packages\/[a-z][a-z0-9-]{0,63}\/source$/).max(180), intent, materialDigest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
-export const deliveryPrepareSchema = z.object({ pursuitId: id, expectedRevision: z.number().int().nonnegative(), expectedVisibilityRevision: z.number().int().nonnegative(), actionKey: z.string().min(1).max(200), author: identity, admissionId: id, requestKey: z.string().min(1).max(200), items: z.array(item).min(1).max(4), criteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20) }).strict().refine(v => new Set(v.items.map(i => i.name)).size === v.items.length && new Set(v.items.map(i => i.dir)).size === v.items.length, 'Duplicate material');
+export const deliveryPrepareSchema = z.object({ pursuitId: id, expectedRevision: z.number().int().nonnegative(), expectedVisibilityRevision: z.number().int().nonnegative(), actionKey: z.string().min(1).max(200), author: identity, admissionId: id, requestKey: z.string().min(1).max(200), items: z.tuple([item]), criteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20) }).strict();
 export type DeliveryPrepare = z.infer<typeof deliveryPrepareSchema>;
+const stageSelection = item.pick({ dir: true, intent: true });
+export const workerDeliverySchema = z.object({ admissionId: id, material: stageSelection }).strict();
+export function workerDeliveryMaterial(request: z.infer<typeof workerDeliverySchema>, worker: Execution, author: {moduleId:string;hash:string}) {
+ const facts = worker.facts.filter(fact => fact.runId === worker.runId && fact.moduleId === author.moduleId && fact.hash === author.hash &&
+  typeof fact.target === 'object' && ['source','stage'].includes(fact.target.tool) && fact.status === 'succeeded' && fact.outputState === 'complete');
+ const outputs = facts.map(fact => {
+  const value=fact.output as Record<string,unknown>|undefined;
+  return {target:fact.target as {tool:string},output:(typeof value?.json==='string'?JSON.parse(value.json):value) as Record<string,unknown>|undefined};
+ });
+ const stages = outputs.filter(({target,output})=>target.tool==='stage'&&output?.dir===request.material.dir);
+ const admissions = outputs.map(({output})=>output?.admission).filter(value =>
+  !!value && typeof value === 'object' && (value as {admissionId?:unknown}).admissionId === request.admissionId) as
+   {target:{name:string;moduleId:string|null;expectedActiveHash:string|null}}[];
+ const stage = stages.at(-1)?.output;
+ const admission = admissions.at(-1)?.target;
+ if(!stage||!admission||stage.name!==admission.name)throw Error('Original Author stage or admission is unavailable for this Run');
+ return item.parse({name:stage.name,dir:stage.dir,materialDigest:stage.materialDigest,intent:request.material.intent,
+  ...(admission.moduleId?{baseline:{moduleId:admission.moduleId,expectedActiveHash:admission.expectedActiveHash}}:{})});
+}
 // Mirrors the actual kernel candidateReceiptSchema, including changing lifecycle projections.
-export const deliveryReceiptSchema = z.object({ receiptId: id, admissionId: id, requestKey: z.string().min(1).max(200), submitter: identity, state: z.enum(['submitted','pending_approval','approved','rejected']), approvalId: id.nullable(), members: z.array(z.object({ name: z.string().min(1).max(64), moduleId: id, hash, versionId: id, expectedActiveHash: hash.nullable(), materialDigest: z.string().regex(/^[a-f0-9]{64}$/), status: z.enum(['building','testing','pending_review','approved','rejected']), selected: z.boolean() }).strict()).min(1).max(4) }).strict();
-type Receipt = z.infer<typeof deliveryReceiptSchema>;
+export const deliveryReceiptSchema = z.object({ receiptId: id, admissionId: id, requestKey: z.string().min(1).max(200), submitter: identity, state: z.enum(['submitted','pending_approval','approved','rejected']), approvalId: id.nullable(), member: z.object({ name: z.string().min(1).max(64), moduleId: id, hash, versionId: id, expectedActiveHash: hash.nullable(), materialDigest: z.string().regex(/^[a-f0-9]{64}$/), status: z.enum(['building','testing','pending_review','approved','rejected']), selected: z.boolean() }).strict() }).strict();
+type WireReceipt = z.infer<typeof deliveryReceiptSchema>;
+type Receipt = Omit<WireReceipt, 'member'> & { members: WireReceipt['member'][] };
 type Module = { id: string; name: string; status: string; activeHash: string | null };
 export type DeliveryRecord = {
  id: string; pursuitId: string; revision: number; visibilityRevision: number; actionKey: string;
@@ -59,8 +79,9 @@ const immutableReceipt = (r: Receipt) => ({
 const terminalFailure = (r: DeliveryRecord) => r.status === 'failed' || r.status === 'rejected';
 const blocksPursuit = (r: DeliveryRecord) => !r.withdrawn && !terminalFailure(r) && r.receipt?.state !== 'rejected' && !r.receipt?.members.every(m => m.selected && r.directory.some(d => d.id === m.moduleId && d.activeHash === m.hash && d.status === 'active'));
 const errorReason = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 2000);
+class AuthorPaused extends Error {}
 const failUndispatched = (r: DeliveryRecord, error: unknown) => {
- if(r.withdrawn || r.status !== 'coordinator-ready' || r.receipt)return false;
+ if(r.withdrawn || r.status !== 'coordinator-ready' || r.receipt || error instanceof AuthorPaused)return false;
  r.status='failed';r.observation=`submission failed before dispatch: ${errorReason(error)}`;return true;
 };
 
@@ -71,11 +92,15 @@ export class CoreDelivery {
  constructor(directory: string, private service: CoreMindService, private call: CoreCall, private options: DeliveryOptions) {
   const dir = resolve(directory); if (existsSync(dir) && (!lstatSync(dir).isDirectory() || lstatSync(dir).isSymbolicLink())) throw Error('Unsafe delivery directory');
   mkdirSync(dir,{recursive:true,mode:0o700}); chmodSync(dir,0o700);
-  const path=join(dir,'mind-delivery.sqlite'); if(existsSync(path)&&(!lstatSync(path).isFile()||lstatSync(path).isSymbolicLink()))throw Error('Unsafe delivery database');
+  const path=join(dir,'mind.sqlite'); if(existsSync(path)&&(!lstatSync(path).isFile()||lstatSync(path).isSymbolicLink()))throw Error('Unsafe delivery database');
   this.db=new Database(path,{create:true}); chmodSync(path,0o600);
   this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS delivery (id TEXT PRIMARY KEY, command_key TEXT UNIQUE NOT NULL, body TEXT NOT NULL)');
  }
  close(){this.db.close();}
+ changeStamp(){
+  const rows=this.db.query("SELECT json_remove(body, '$.updatedAt') AS visible FROM delivery ORDER BY id").all();
+  return coreDigest(rows);
+ }
  /** Coordinator waits reserve no executor lane; activated exact targets may resume the original goal. */
  pendingFor(pursuitId:string){return (this.db.query('SELECT body FROM delivery').all() as {body:string}[]).some(row=>{const r:DeliveryRecord=JSON.parse(row.body);return r.pursuitId===pursuitId&&blocksPursuit(r);});}
  cleanupWithdrawn(){
@@ -91,7 +116,20 @@ export class CoreDelivery {
  private now(){return this.options.now?.() ?? new Date().toISOString();}
  private get(idValue:string):DeliveryRecord { const row=this.db.query('SELECT body FROM delivery WHERE id=?').get(id.parse(idValue)) as {body:string}|null;if(!row)throw Error('Delivery not found');return JSON.parse(row.body); }
  private save(r:DeliveryRecord){r.updatedAt=this.now();const body=canonical(r);if(body.length>100_000)throw Error('Delivery record too large');this.db.query('INSERT INTO delivery(id,command_key,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(r.id,coreDigest([r.author,r.admissionId,r.requestKey]),body);}
- list(input:{limit?:number;after?:string}, access:CoreAccess){owner(access);const p=z.object({limit:z.number().int().min(1).max(50).default(20),after:id.optional()}).strict().parse(input);const rows=this.db.query('SELECT body FROM delivery WHERE id>? ORDER BY id LIMIT ?').all(p.after??'',p.limit+1) as {body:string}[];const values=rows.slice(0,p.limit).map(row=>{const r:DeliveryRecord=JSON.parse(row.body);return {id:r.id,pursuitId:r.pursuitId,status:r.status,withdrawn:r.withdrawn,observation:r.observation,cleanup:r.cleanup,needsDecision:!r.withdrawn&&(r.status==='coordinator-ready'||r.receipt?.state==='pending_approval')};});return {items:values,nextCursor:rows.length>p.limit?values.at(-1)!.id:null};}
+ list(input: { limit?: number; after?: string; pursuitId?: string }, access: CoreAccess) {
+  owner(access);
+  const query = z.object({ limit: z.number().int().min(1).max(50).default(20), after: id.optional(), pursuitId: id.optional() }).strict().parse(input);
+  const rows = this.db.query(`SELECT body FROM delivery
+    WHERE id > ? AND (? IS NULL OR json_extract(body, '$.pursuitId') = ?)
+    ORDER BY id LIMIT ?`).all(query.after ?? '', query.pursuitId ?? null, query.pursuitId ?? null, query.limit + 1) as { body: string }[];
+  const items = rows.slice(0, query.limit).map(({ body }) => {
+   const record: DeliveryRecord = JSON.parse(body);
+   const { id, pursuitId, status, withdrawn, observation, cleanup, receipt } = record;
+   const needsDecision = !withdrawn && (status === 'coordinator-ready' || receipt?.state === 'pending_approval');
+   return { id, pursuitId, status, withdrawn, observation, cleanup, needsDecision };
+  });
+  return { items, nextCursor: rows.length > query.limit ? items.at(-1)!.id : null };
+ }
  detail(idValue:string,access:CoreAccess){owner(access);return this.get(idValue);}
  private async modules():Promise<Module[]> {
   const result:Module[]=[];let cursor:string|undefined;const seen=new Set<string>();
@@ -114,12 +152,34 @@ export class CoreDelivery {
   try{this.assertTargets(r.materials,modules);}
   catch(error){
    // A known version conflict invalidates this candidate; it must not block a fresh investigation forever.
-   this.withdraw(r.id,{subject:'delivery-baseline',role:'owner',scopes:[{}]});
-   const withdrawn=this.get(r.id);withdrawn.observation=error instanceof Error?error.message:String(error);this.save(withdrawn);
+   const changed=this.db.transaction(()=>{
+    const current=this.get(r.id);
+    if(current.withdrawn||current.status!=='coordinator-ready'||current.receipt)return false;
+    current.withdrawn=true;current.status='withdrawn';current.payload=null;
+    current.observation=errorReason(error);this.save(current);return true;
+   }).immediate();
+   if(changed)this.checkpointWithdrawal(r.id);
    throw error;
   }
  }
- private authorLive(r:Pick<DeliveryRecord,'author'>,modules:Module[]){if(!modules.some(m=>m.id===r.author.moduleId&&m.name==='author'&&m.status==='active'&&m.activeHash===r.author.hash))throw Error('Original Author identity is no longer active');}
+ private pinnedAuthor(r:Pick<DeliveryRecord,'author'>,modules:Module[]){return modules.find(m=>m.id===r.author.moduleId&&m.name==='author'&&m.activeHash===r.author.hash);}
+ private authorLive(r:Pick<DeliveryRecord,'author'>,modules:Module[]){
+  const author=this.pinnedAuthor(r,modules);
+  if(author?.status==='paused')throw new AuthorPaused('Original Author is paused');
+  if(author?.status!=='active')throw Error('Original Author identity is no longer active');
+ }
+ async expireStaleAuthor(records:readonly DeliveryRecord[]){
+  const pending=records.filter(r=>!r.withdrawn&&r.status==='coordinator-ready'&&!r.receipt);
+  if(!pending.length)return;
+  const modules=await this.modules();
+  for(const snapshot of pending){
+   if(this.pinnedAuthor(snapshot,modules))continue;
+   this.db.transaction(()=>{
+    const current=this.get(snapshot.id);
+    if(failUndispatched(current,Error('Author 版本已变更，需要重新生成交付证明')))this.save(current);
+   }).immediate();
+  }
+ }
  private guard(p:DeliveryPrepare,access:CoreAccess){this.service.guardAction({pursuitId:p.pursuitId,expectedRevision:p.expectedRevision,expectedVisibilityRevision:p.expectedVisibilityRevision,actionKey:p.actionKey,target:`${p.author.moduleId}.submit`,arguments:command(p)},access);}
  private basis(p:Pursuit,access:CoreAccess){
   const s=this.service.store.read(),evidenceRefs=new Set(p.evidenceRefs);
@@ -139,8 +199,10 @@ export class CoreDelivery {
  private live(r:DeliveryRecord,access:CoreAccess){
   const s=this.service.store.read();const p=this.service.detail({kind:'pursuit',id:r.pursuitId},access) as Pursuit;
   const held=p.currentActor?.actor===r.worker.actor&&p.currentActor.runRef===r.worker.runId;
-  const released=!p.currentActor;
-  if(!s.settings.enabled||s.settings.restoreBlocked||s.visibilityRevision!==r.visibilityRevision||(!held&&!released)||this.basis(p,access)!==r.pursuitBasis||p.paused||['done','ended'].includes(p.status)||p.currentActor?.stopRequested)throw Error('Pursuit authorization or visibility changed');
+  const dispatched=!!r.receipt||r.status==='submit-unknown';
+  if(!s.settings.enabled||s.settings.restoreBlocked||
+   (!dispatched&&p.currentActor&&(!held||p.currentActor.stopRequested))||this.basis(p,access)!==r.pursuitBasis||
+   p.paused||['done','ended'].includes(p.status))throw Error('Pursuit authorization or visibility changed');
  }
  async prepare(input:unknown,access:CoreAccess){
   const p=deliveryPrepareSchema.parse(input);if(!access.execution)throw Error('Current worker execution required');
@@ -151,11 +213,16 @@ export class CoreDelivery {
   this.guard(p,access); // An async directory read never extends a stale authorization.
   const current=this.options.worker(access.execution.runRef);
   if(!current||current.id!==e.id||current.runId!==e.runId||!same(current.principal,e.principal)||current.settled||current.ended||current.stopRequested)throw Error('Original worker changed during preparation');
+  const worker = { executionId:e.id, runId:e.runId, actor:access.execution.actor, principal:e.principal };
   const key=coreDigest([p.author,p.admissionId,p.requestKey]), recordId=coreDigest(['delivery',key]);
+  return this.db.transaction(()=>{
   const prior=this.db.query('SELECT body FROM delivery WHERE command_key=?').get(key) as {body:string}|null;
   const basis=this.basis(this.service.detail({kind:'pursuit',id:p.pursuitId},access),access);
   if(prior){const r:DeliveryRecord=JSON.parse(prior.body);if(r.prepareDigest!==coreDigest(p)||r.worker.executionId!==e.id||r.pursuitBasis!==basis||r.withdrawn)throw Error('Original delivery identity conflicts');return {id:r.id,status:r.status};}
-  const r:DeliveryRecord={id:recordId,pursuitId:p.pursuitId,revision:p.expectedRevision,visibilityRevision:p.expectedVisibilityRevision,actionKey:p.actionKey,author:p.author,admissionId:p.admissionId,requestKey:p.requestKey,worker:{executionId:e.id,runId:e.runId,actor:access.execution.actor,principal:e.principal},commandDigest:coreDigest(command(p)),prepareDigest:coreDigest(p),pursuitBasis:basis,materials:p.items.map(({name,materialDigest,baseline})=>({name,materialDigest,...(baseline?{baseline}:{})})),payload:p,proof:[],status:'awaiting-worker-proof',withdrawn:false,receipt:null,observation:'waiting for actual settled worker stage proof',directory:[],cleanup:'content retained',updatedAt:this.now()};this.save(r);return {id:r.id,status:r.status};
+  const occupied=this.db.query("SELECT id FROM delivery WHERE json_extract(body, '$.author.moduleId')=? AND json_extract(body, '$.requestKey')=? LIMIT 1").get(p.author.moduleId,p.requestKey);
+  if(occupied)throw Error('Submission key already belongs to another delivery');
+  const r:DeliveryRecord={id:recordId,pursuitId:p.pursuitId,revision:p.expectedRevision,visibilityRevision:p.expectedVisibilityRevision,actionKey:p.actionKey,author:p.author,admissionId:p.admissionId,requestKey:p.requestKey,worker,commandDigest:coreDigest(command(p)),prepareDigest:coreDigest(p),pursuitBasis:basis,materials:p.items.map(({name,materialDigest,baseline})=>({name,materialDigest,...(baseline?{baseline}:{})})),payload:p,proof:[],status:'awaiting-worker-proof',withdrawn:false,receipt:null,observation:'waiting for actual settled worker stage proof',directory:[],cleanup:'content retained',updatedAt:this.now()};this.save(r);return {id:r.id,status:r.status};
+  }).immediate();
  }
  /** Trusted settle hook only. Call BEFORE CoreExecutor scrubs Execution.facts.output. */
  async capture(e:Execution):Promise<number>{
@@ -172,7 +239,8 @@ export class CoreDelivery {
   }return captured;
  }
  private accept(r:DeliveryRecord,raw:unknown){
-  const receipt=deliveryReceiptSchema.parse(raw);
+  const {member,...fields}=deliveryReceiptSchema.parse(raw);
+  const receipt:Receipt={...fields,members:[member]};
   this.db.transaction(()=>{r=this.get(r.id);
   if(receipt.admissionId!==r.admissionId||receipt.requestKey!==r.requestKey||!same(receipt.submitter,r.author)||receipt.members.length!==r.materials.length||new Set(receipt.members.map(m=>m.name)).size!==receipt.members.length||receipt.members.some(m=>!r.materials.some(i=>i.name===m.name&&i.materialDigest===m.materialDigest&&m.expectedActiveHash===(i.baseline?.expectedActiveHash??null)&&(!i.baseline||m.moduleId===i.baseline.moduleId))))throw Error('Author receipt does not match original material identity');
   if(r.receipt&&!same(immutableReceipt(r.receipt),immutableReceipt(receipt)))throw Error('Immutable receipt identity changed');
@@ -207,7 +275,8 @@ export class CoreDelivery {
     try{
      this.authorLive(r,finalModules);this.live(r,access);
      if(r.withdrawn||r.status!=='coordinator-ready'||!r.payload)throw Error('Delivery withdrawn or changed');
-     original=command(r.payload);if(coreDigest(original)!==r.commandDigest)throw Error('Original command changed');
+     original=command(r.payload);if(original.items.length!==1)throw Error('Legacy grouped delivery needs individual admissions');
+     if(coreDigest(original)!==r.commandDigest)throw Error('Original command changed');
     }catch(error){
      if(failUndispatched(r,error))this.save(r);
      return {error}; // Commit the failure before propagating it outside the transaction.
@@ -219,7 +288,9 @@ export class CoreDelivery {
    if('error'in prepared)throw prepared.error;
    let raw:unknown;
    try{
-    raw=await this.call(target(r,'submit'),{input:JSON.stringify(prepared.original)},{key:r.requestKey,expectedTarget:{moduleId:r.author.moduleId,hash:r.author.hash}});
+    const {items:[item],...request}=prepared.original;
+    const submission={...item,materialDigest:r.materials[0]!.materialDigest};
+    raw=await this.call(target(r,'submit'),{input:{...request,item:submission}},{key:r.requestKey,expectedTarget:{moduleId:r.author.moduleId,hash:r.author.hash}});
    }catch(error){
     const failure=error as {code?:string;reason?:string}|null;
     const refused=failure?.reason==='not_dispatched'&&failure.code==='unavailable'
@@ -245,7 +316,17 @@ export class CoreDelivery {
   // The approved owner coordinator reads the fixed kernel receipt independently of
   // the submitter's current version. Never replay the original submission here.
   const selector=r.receipt?{receiptId:r.receipt.receiptId}:{admissionId:r.admissionId,key:r.requestKey};
-  const raw=await this.call('modules.receipt',selector);r=this.get(r.id);this.accept(r,raw);
+  let raw:unknown;
+  try{raw=await this.call('modules.receipt',selector);}
+  catch(error){
+   if(r.materials.length>1)this.db.transaction(()=>{
+    const current=this.get(r.id);
+    current.observation='Legacy grouped receipt unavailable through the single-application contract; original receipt selector retained';
+    this.save(current);
+   }).immediate();
+   throw error;
+  }
+  r=this.get(r.id);this.accept(r,raw);
   const liveModules=await this.modules();
   return this.db.transaction(()=>{r=this.get(r.id);
   r.directory=liveModules.filter(m=>r.receipt!.members.some(i=>i.moduleId===m.id));

@@ -8,11 +8,11 @@ import { CoreMindService } from './core-service';
 import { deliveryRuntimeHooks } from './core-runtime';
 import { CoreExecutionJournal, type CoreCall } from './core-execution';
 import type { CoreAccess, Pursuit } from './core-types';
-import { candidateReceiptSchema } from '../../../../../../contracts/src/steward/module-candidates';
-import { parseSubmit, parseReceipt } from '../author/contracts';
-import { assertInterleavedSettlementConverges } from '../../__testing__/state-machine-invariants';
+import { candidateReceiptSchema } from '../Chrona/packages/contracts/src/steward/module-candidates';
+import { parseSubmit, parseReceipt } from '../chrona-module-author/contracts';
+import { assertInterleavedSettlementConverges } from '../Chrona/packages/kernel/src/__testing__/state-machine-invariants';
 const owner:CoreAccess={subject:'owner',role:'owner',scopes:[{}]};
-const author={moduleId:'author-id',hash:'a'.repeat(40)}, principal={moduleId:'mind-id',hash:'b'.repeat(40)};
+const author={moduleId:'author-id',hash:'a'.repeat(64)}, principal={moduleId:'mind-id',hash:'b'.repeat(64)};
 function fixture(){
  const dir=mkdtempSync(join(tmpdir(),'mind-delivery-')),store=new CoreMindStore(dir),service=new CoreMindService(store),journal=new CoreExecutionJournal(dir);
  const p=service.pursue({actionKey:'pursue',expectedVisibilityRevision:0,expectedRevision:0,scope:{},semanticKey:'new-capability',goal:'Deliver a new capability',completionCriteria:['Verify real result'],reason:'explicit-goal',evidenceRefs:[],understandingRefs:[]},owner).value as Pursuit;
@@ -20,14 +20,14 @@ function fixture(){
  const worker:CoreAccess={subject:'mind',role:'runtime',scopes:[{}],execution:{actor:'mind',runRef:e.runId}};
  const claimed=service.claim({pursuitId:p.id,expectedRevision:p.revision,expectedVisibilityRevision:0,actionKey:'claim'},worker).value as Pursuit;e.revision=claimed.revision;journal.save(e);
  const input:DeliveryPrepare={pursuitId:p.id,expectedRevision:claimed.revision,expectedVisibilityRevision:0,actionKey:'delivery',author,admissionId:'admission',requestKey:'stable-command',items:[{name:'calendar',dir:'packages/calendar-stage/source',intent:{changes:['private-intent-marker'],preserves:[]},materialDigest:'c'.repeat(64)}],criteria:['private-criteria-marker']};
- const receipt:ReturnType<typeof candidateReceiptSchema.parse>={receiptId:'real-receipt',admissionId:input.admissionId,requestKey:input.requestKey,submitter:author,state:'pending_approval',approvalId:'approval',members:[{name:'calendar',moduleId:'calendar-id',hash:'d'.repeat(40),versionId:'version',expectedActiveHash:null,materialDigest:input.items[0]!.materialDigest,status:'pending_review',selected:false}]};
+ const receipt:ReturnType<typeof candidateReceiptSchema.parse>={receiptId:'real-receipt',admissionId:input.admissionId,requestKey:input.requestKey,submitter:author,state:'pending_approval',approvalId:'approval',member:{name:'calendar',moduleId:'calendar-id',hash:'d'.repeat(64),versionId:'version',expectedActiveHash:null,materialDigest:input.items[0]!.materialDigest,status:'pending_review',selected:false}};
  const state={authorHash:author.hash,submits:0,receiptQueries:[] as unknown[],lost:false,admission:true,active:false,badReceipt:false,baseline:null as null|string,submitError:undefined as Error|undefined,receiptError:undefined as Error|undefined,hold:undefined as undefined|(()=>Promise<void>)};
  const calls:{target:unknown;args:Record<string,unknown>;key?:string}[]=[];
  const call:CoreCall=async(target,args,options)=>{
   calls.push({target,args,key:options?.key});
-  if(target==='modules.list')return {items:[{id:author.moduleId,name:'author',status:'active',activeHash:state.authorHash},...(state.baseline?[{id:'calendar-id',name:'calendar',status:'active',activeHash:state.baseline}]:[]),...(state.active?[{id:'calendar-id',name:'calendar',status:'active',activeHash:'d'.repeat(40)}]:[])],nextCursor:null};
+  if(target==='modules.list')return {items:[{id:author.moduleId,name:'author',status:'active',activeHash:state.authorHash},...(state.baseline?[{id:'calendar-id',name:'calendar',status:'active',activeHash:state.baseline}]:[]),...(state.active?[{id:'calendar-id',name:'calendar',status:'active',activeHash:'d'.repeat(64)}]:[])],nextCursor:null};
   if(typeof target==='object'&&target.moduleId===author.moduleId&&target.tool==='submit'){
-   expect(options?.expectedTarget).toEqual({moduleId:author.moduleId,hash:author.hash});state.submits++;expect(parseSubmit(JSON.parse(args.input as string))).toEqual({admissionId:input.admissionId,requestKey:input.requestKey,items:input.items.map(({name,dir,intent})=>({name,dir,intent}))});expect(options?.key).toBe(input.requestKey);await state.hold?.();if(state.submitError)throw state.submitError;if(state.lost)throw Error('lost reply');return structuredClone(receipt);
+   expect(options?.expectedTarget).toEqual({moduleId:author.moduleId,hash:author.hash});state.submits++;expect(parseSubmit(args.input)).toEqual({admissionId:input.admissionId,requestKey:input.requestKey,item:{name:input.items[0].name,dir:input.items[0].dir,intent:input.items[0].intent,materialDigest:input.items[0].materialDigest}});expect(options?.key).toBe(input.requestKey);await state.hold?.();if(state.submitError)throw state.submitError;if(state.lost)throw Error('lost reply');return structuredClone(receipt);
   }
   if(target==='modules.receipt'){const selector='receiptId'in args?{receiptId:args.receiptId}:{admissionId:args.admissionId,requestKey:args.key};parseReceipt(selector);state.receiptQueries.push(selector);if(state.receiptError)throw state.receiptError;return {...structuredClone(receipt),...(state.badReceipt?{receiptId:'other-receipt'}:{})};}
   throw Error('Unexpected bounded call');
@@ -41,11 +41,13 @@ test('actual stage proof gates owner-only submission; exact structured receipt a
  const f=fixture();try{
   expect(candidateReceiptSchema.parse(f.receipt)).toEqual(deliveryReceiptSchema.parse(f.receipt));
   const r=await f.delivery.prepare(f.input,f.worker);expect(r.status).toBe('awaiting-worker-proof');
+  expect(f.delivery.list({pursuitId:r.pursuitId},owner).items.map(item=>item.id)).toEqual([r.id]);
+  expect(f.delivery.list({pursuitId:'other-pursuit'},owner)).toEqual({items:[],nextCursor:null});
   await expect(f.delivery.submit(r.id,owner)).rejects.toThrow('stage proof');expect(f.state.submits).toBe(0);
   expect(await f.stage(r.id)).toBe(1);expect(f.delivery.detail(r.id,owner).proof[0]!.callId).toBe('actual-stage-call');
   for(const access of [f.worker,{...owner,role:'application' as const}]){await expect(f.delivery.submit(r.id,access)).rejects.toThrow('Owner');expect(()=>f.delivery.list({},access)).toThrow('Owner');expect(()=>f.delivery.detail(r.id,access)).toThrow('Owner');}
-  const submitted=await f.delivery.submit(r.id,owner);expect(submitted.receipt).toEqual(f.receipt);expect(submitted.observation).toBe('pending approval');
-  f.receipt.state='approved';f.receipt.members[0]!.status='approved';f.receipt.members[0]!.selected=true;f.state.active=true;
+  const submitted=await f.delivery.submit(r.id,owner);expect(submitted.receipt).toMatchObject({receiptId:f.receipt.receiptId,members:[f.receipt.member]});expect(submitted.observation).toBe('pending approval');
+  f.receipt.state='approved';f.receipt.member.status='approved';f.receipt.member.selected=true;f.state.active=true;
   const active=await f.delivery.reconcile(r.id,owner);expect(active.observation).toBe('active; waiting for owner proof of original goal');expect(f.state.receiptQueries).toEqual([{receiptId:'real-receipt'}]);expect(f.store.read().pursuits[0]!.status).not.toBe('done');
   f.state.badReceipt=true;await expect(f.delivery.reconcile(r.id,owner)).rejects.toThrow('Immutable');expect(f.delivery.detail(r.id,owner).receipt!.receiptId).toBe('real-receipt');
  }finally{f.cleanup();}
@@ -63,7 +65,7 @@ test.each([false,true])('first prepared material survives applied progress and a
   f.reopen();expect(f.delivery.cleanupWithdrawn()).toEqual({deferred:0});
   const hooks=deliveryRuntimeHooks(()=>f.delivery,()=>{throw Error('Stage proof already captured');});
   await hooks.advanceDeliveries!(()=>true);
-  expect(f.delivery.detail(r.id,owner)).toMatchObject({status:'submitted',requestKey:before.requestKey,prepareDigest:before.prepareDigest,materials:before.materials,receipt:f.receipt});
+  expect(f.delivery.detail(r.id,owner)).toMatchObject({status:'submitted',requestKey:before.requestKey,prepareDigest:before.prepareDigest,materials:before.materials,receipt:{receiptId:f.receipt.receiptId,members:[f.receipt.member]}});
   expect(f.state.submits).toBe(1);expect(f.journal.all()).toHaveLength(1);
   expect(f.store.read().pursuits[0]!.status).toBe('waiting');
  }finally{f.cleanup();}
@@ -93,13 +95,13 @@ test('lost reply survives restart and withdrawal; only original admission/key re
  const f=fixture();try{const r=await f.delivery.prepare(f.input,f.worker);await f.stage(r.id);f.state.lost=true;await expect(f.delivery.submit(r.id,owner)).rejects.toThrow('lost reply');expect(f.delivery.detail(r.id,owner).status).toBe('submit-unknown');f.reopen();
   f.store.update(tx=>{const m=tx.meta();m.visibilityRevision++;tx.setMeta(m);});
   const forgotten=f.delivery.withdraw(r.id,owner);expect(forgotten.payload).toBeNull();expect(forgotten.cleanup).toContain('content-free');
-  const bytes=readFileSync(join(f.dir,'mind-delivery.sqlite'));expect(bytes.includes(Buffer.from('private-intent-marker'))).toBe(false);expect(bytes.includes(Buffer.from('private-criteria-marker'))).toBe(false);
+  const bytes=readFileSync(join(f.dir,'mind.sqlite'));expect(bytes.includes(Buffer.from('private-intent-marker'))).toBe(false);expect(bytes.includes(Buffer.from('private-criteria-marker'))).toBe(false);
   f.reopen();const recovered=await f.delivery.submit(r.id,owner);expect(recovered.receipt!.receiptId).toBe('real-receipt');expect(recovered.withdrawn).toBe(true);expect(recovered.payload).toBeNull();expect(f.state.submits).toBe(1);expect(f.state.receiptQueries).toEqual([{admissionId:'admission',requestKey:'stable-command'}]);
-  expect(statSync(join(f.dir,'mind-delivery.sqlite')).mode&0o777).toBe(0o600);expect(statSync(f.dir).mode&0o777).toBe(0o700);
+  expect(statSync(join(f.dir,'mind.sqlite')).mode&0o777).toBe(0o600);expect(statSync(f.dir).mode&0o777).toBe(0o700);
  }finally{f.cleanup();}
 });
 test('proof rejects wrong run, called Author identity, target, result state, material and unselected tools',async()=>{
- const mutations=[(e:any)=>e.facts[0].runId='forged',(e:any)=>e.facts[0].moduleId=principal.moduleId,(e:any)=>e.facts[0].hash='e'.repeat(40),(e:any)=>e.facts[0].target.tool='prepare',(e:any)=>e.facts[0].outputState='partial',(e:any)=>e.facts[0].status='failed',(e:any)=>e.facts[0].output.dir='packages/other/source',(e:any)=>e.facts[0].output.materialDigest='0'.repeat(64),(e:any)=>e.facts[0].output.name='other',(e:any)=>e.tools=[],(e:any)=>e.stopRequested=true,(e:any)=>e.terminalStatus='failed',(e:any)=>e.ended=false,(e:any)=>e.active=true];
+ const mutations=[(e:any)=>e.facts[0].runId='forged',(e:any)=>e.facts[0].moduleId=principal.moduleId,(e:any)=>e.facts[0].hash='e'.repeat(64),(e:any)=>e.facts[0].target.tool='prepare',(e:any)=>e.facts[0].outputState='partial',(e:any)=>e.facts[0].status='failed',(e:any)=>e.facts[0].output.dir='packages/other/source',(e:any)=>e.facts[0].output.materialDigest='0'.repeat(64),(e:any)=>e.facts[0].output.name='other',(e:any)=>e.tools=[],(e:any)=>e.stopRequested=true,(e:any)=>e.terminalStatus='failed',(e:any)=>e.ended=false,(e:any)=>e.active=true];
  for(const mutation of mutations){const f=fixture();try{const r=await f.delivery.prepare(f.input,f.worker);expect(await f.stage(r.id,mutation)).toBe(0);await expect(f.delivery.submit(r.id,owner)).rejects.toThrow('stage proof');expect(f.state.submits).toBe(0);}finally{f.cleanup();}}
 },20000);
 test('current real worker, reserved names, NEW targets, original command conflicts and strict JSON enforced',async()=>{
@@ -108,12 +110,13 @@ test('current real worker, reserved names, NEW targets, original command conflic
   expect(deliveryPrepareSchema.safeParse({...f.input,role:'owner'}).success).toBe(false);expect(deliveryPrepareSchema.safeParse({...f.input,items:[{...f.input.items[0],dir:'packages/../source'}]}).success).toBe(false);
   const r=await f.delivery.prepare(f.input,f.worker);expect(await f.delivery.prepare(f.input,f.worker)).toEqual(r);
   await expect(f.delivery.prepare({...f.input,criteria:['changed']},f.worker)).rejects.toThrow('conflicts');
-  f.state.authorHash='e'.repeat(40);await expect(f.stage(r.id)).rejects.toThrow('Author identity');
+  f.state.authorHash='e'.repeat(64);await expect(f.stage(r.id)).rejects.toThrow('Author identity');
  }finally{f.cleanup();}
 });
-test('fresh submit blocks stale authorization, changed Author identity, denied admission and expired source evidence',async()=>{
+test('fresh submit tolerates unrelated visibility changes and blocks changed authorization',async()=>{
  for(const kind of ['visibility','criteria','disabled','author','admission','expired']){const f=fixture();try{const r=await f.delivery.prepare(f.input,f.worker);await f.stage(r.id);
-  if(kind==='author')f.state.authorHash='e'.repeat(40);else if(kind==='admission')f.state.admission=false;else f.store.update(tx=>{if(kind==='visibility'){const m=tx.meta();m.visibilityRevision++;tx.setMeta(m);}if(kind==='disabled'){const s=tx.settings();s.enabled=false;tx.setSettings(s);}if(kind==='criteria'){const p=tx.get('pursuit',f.input.pursuitId)!;p.completionCriteria=['Different user acceptance criteria'];tx.put('pursuit',p);}if(kind==='expired'){const e=tx.list('evidence')[0]!;e.expiredAt=new Date().toISOString();tx.put('evidence',e);}});
+  if(kind==='author')f.state.authorHash='e'.repeat(64);else if(kind==='admission')f.state.admission=false;else f.store.update(tx=>{if(kind==='visibility'){const m=tx.meta();m.visibilityRevision++;tx.setMeta(m);}if(kind==='disabled'){const s=tx.settings();s.enabled=false;tx.setSettings(s);}if(kind==='criteria'){const p=tx.get('pursuit',f.input.pursuitId)!;p.completionCriteria=['Different user acceptance criteria'];tx.put('pursuit',p);}if(kind==='expired'){const e=tx.list('evidence')[0]!;e.expiredAt=new Date().toISOString();tx.put('evidence',e);}});
+  if(kind==='visibility'){await f.delivery.submit(r.id,owner);expect(f.state.submits).toBe(1);continue;}
   await expect(f.delivery.submit(r.id,owner)).rejects.toThrow();expect(f.state.submits).toBe(0);
   expect(f.delivery.detail(r.id,owner).status).toBe('failed');expect(f.delivery.pendingFor(f.input.pursuitId)).toBe(false);
   expect(f.delivery.list({},owner).items[0]).toMatchObject({status:'failed',needsDecision:false,observation:expect.stringContaining('before dispatch')});
@@ -127,7 +130,7 @@ test('real responsibility release permits owner handoff; a new claim blocks fres
  }finally{f.cleanup();}}
 });
 test('unknown command recovers by fixed kernel receipt after Author upgrade',async()=>{
- const f=fixture();try{const r=await f.delivery.prepare(f.input,f.worker);await f.stage(r.id);f.state.lost=true;await expect(f.delivery.submit(r.id,owner)).rejects.toThrow('lost reply');f.reopen();f.state.authorHash='e'.repeat(40);expect((await f.delivery.reconcile(r.id,owner)).receipt!.receiptId).toBe('real-receipt');expect(f.state.receiptQueries).toEqual([{admissionId:'admission',requestKey:'stable-command'}]);expect(f.state.submits).toBe(1);
+ const f=fixture();try{const r=await f.delivery.prepare(f.input,f.worker);await f.stage(r.id);f.state.lost=true;await expect(f.delivery.submit(r.id,owner)).rejects.toThrow('lost reply');f.reopen();f.state.authorHash='e'.repeat(64);expect((await f.delivery.reconcile(r.id,owner)).receipt!.receiptId).toBe('real-receipt');expect(f.state.receiptQueries).toEqual([{admissionId:'admission',requestKey:'stable-command'}]);expect(f.state.submits).toBe(1);
  }finally{f.cleanup();}
 });
 test('two ledger instances cannot dispatch the same original command twice',async()=>{
@@ -157,15 +160,15 @@ test('a user control arriving during admission verification blocks fresh dispatc
 
 test('existing application update binds baseline through prepare, receipt and restart; stale updates never submit',async()=>{
  for(const stale of [false,true]){const f=fixture();try{
-  const hash='9'.repeat(40);f.state.baseline=hash;f.input.items[0]!.baseline={moduleId:'calendar-id',expectedActiveHash:hash};f.receipt.members[0]!.expectedActiveHash=hash;
+  const hash='9'.repeat(64);f.state.baseline=hash;f.input.items[0]!.baseline={moduleId:'calendar-id',expectedActiveHash:hash};f.receipt.member.expectedActiveHash=hash;
   const r=await f.delivery.prepare(f.input,f.worker);await f.stage(r.id);f.reopen();
-  if(stale){f.state.baseline='8'.repeat(40);await expect(f.delivery.submit(r.id,owner)).rejects.toThrow('baseline changed');expect(f.state.submits).toBe(0);expect(f.delivery.detail(r.id,owner).withdrawn).toBe(true);expect(f.delivery.pendingFor(f.input.pursuitId)).toBe(false);}
+  if(stale){f.state.baseline='8'.repeat(64);await expect(f.delivery.submit(r.id,owner)).rejects.toThrow('baseline changed');expect(f.state.submits).toBe(0);expect(f.delivery.detail(r.id,owner).withdrawn).toBe(true);expect(f.delivery.pendingFor(f.input.pursuitId)).toBe(false);}
   else{const submitted=await f.delivery.submit(r.id,owner);expect(submitted.receipt!.members[0]!.expectedActiveHash).toBe(hash);expect(f.store.read().pursuits[0]!.status).not.toBe('done');}
  }finally{f.cleanup();}}
 });
 test('an existing name without baseline and mismatched update receipt are rejected',async()=>{
  const f=fixture();try{
-  f.state.baseline='9'.repeat(40);await expect(f.delivery.prepare(f.input,f.worker)).rejects.toThrow('baseline is required');
+  f.state.baseline='9'.repeat(64);await expect(f.delivery.prepare(f.input,f.worker)).rejects.toThrow('baseline is required');
   f.input.items[0]!.baseline={moduleId:'calendar-id',expectedActiveHash:f.state.baseline};const r=await f.delivery.prepare(f.input,f.worker);await f.stage(r.id);
   await expect(f.delivery.submit(r.id,owner)).rejects.toThrow('receipt does not match');expect(f.delivery.detail(r.id,owner).status).toBe('submit-unknown');
  }finally{f.cleanup();}
@@ -184,7 +187,7 @@ test('pre-dispatch failure preserves its reason through restart and scrubs detai
   expect((await f.delivery.reconcile(id,owner)).status).toBe('failed');expect(f.calls).toHaveLength(calls);
   f.delivery.forget(id,owner);f.reopen();
   expect(f.delivery.detail(id,owner)).toMatchObject({status:'failed',payload:null,withdrawn:true,observation:'withdrawn; submission failed before dispatch'});
-  expect(readFileSync(join(f.dir,'mind-delivery.sqlite')).includes(Buffer.from('private-intent-marker'))).toBe(false);
+  expect(readFileSync(join(f.dir,'mind.sqlite')).includes(Buffer.from('private-intent-marker'))).toBe(false);
  }finally{f.cleanup();}
 });
 
@@ -205,7 +208,7 @@ test.each(['invalid','forbidden','not_found','conflict','unavailable','cycle','f
    expect(f.state.submits).toBe(1);
    f.reopen();f.state.receiptError = undefined;
    const recovered = await f.delivery.reconcile(id, owner);
-   expect(recovered.receipt).toEqual(f.receipt);expect(f.state.submits).toBe(1);
+   expect(recovered.receipt).toMatchObject({receiptId:f.receipt.receiptId,members:[f.receipt.member]});expect(f.state.submits).toBe(1);
    expect(f.state.receiptQueries).toEqual(Array(2).fill({admissionId:'admission',requestKey:'stable-command'}));
   } finally { f.cleanup(); }
  },
@@ -221,7 +224,7 @@ test.each([
  const f = fixture();
  try {
   const { id } = await f.delivery.prepare(f.input, f.worker);await f.stage(id);
-  f.receipt.state = row.state;f.receipt.members[0]!.status = row.member;f.receipt.members[0]!.selected = row.selected;
+  f.receipt.state = row.state;f.receipt.member.status = row.member;f.receipt.member.selected = row.selected;
   await f.delivery.submit(id, owner);f.state.active = row.active;
   const result = await f.delivery.reconcile(id, owner);
   expect(result.status).toBe(row.status);expect(f.delivery.pendingFor(f.input.pursuitId)).toBe(row.pending);
@@ -235,31 +238,45 @@ test.each([
  } finally { f.cleanup(); }
 });
 
-test('a late preflight failure cannot overwrite another coordinator receipt or unknown dispatch', async () => {
+test.each(['admission refusal','baseline changed'])('a late %s cannot overwrite another coordinator receipt or unknown dispatch', async failure => {
  for (const lost of [false, true]) {
   const f = fixture();let other: CoreDelivery | undefined;
   try {
    const { id } = await f.delivery.prepare(f.input, f.worker);await f.stage(id);
    let release!: () => void, entered!: () => void;
    const started = new Promise<void>(resolve => entered = resolve);
-   f.setAdmissionWait(async () => { entered();await new Promise<void>(resolve => release = resolve);throw Error('late admission refusal'); });
+   f.setAdmissionWait(async () => {
+    entered();await new Promise<void>(resolve => release = resolve);
+    if(failure==='admission refusal')throw Error('late admission refusal');
+    f.state.active=true;
+   });
    const pending = f.delivery.submit(id, owner);
    await started;
    other = new CoreDelivery(f.dir, f.service, f.call, {worker:run => f.journal.all().find(e => e.runId === run),verifyAdmission:async () => {}});
    f.state.lost = lost;
    if (lost) await expect(other.submit(id, owner)).rejects.toThrow('lost reply');
    else await other.submit(id, owner);
-   release();await expect(pending).rejects.toThrow('late admission refusal');
-   expect(f.delivery.detail(id, owner).status).toBe(lost ? 'submit-unknown' : 'submitted');
+   release();await expect(pending).rejects.toThrow();
+   expect(f.delivery.detail(id, owner)).toMatchObject({status:lost?'submit-unknown':'submitted',withdrawn:false});
    expect(f.delivery.pendingFor(f.input.pursuitId)).toBe(true);expect(f.state.submits).toBe(1);
   } finally { other?.close();f.cleanup(); }
  }
 });
 
+test('a separate admission cannot reserve the same Author submission key',async()=>{
+ const f=fixture();try{
+  const original=await f.delivery.prepare(f.input,f.worker);
+  f.reopen();
+  expect(await f.delivery.prepare(f.input,f.worker)).toEqual(original);
+  await expect(f.delivery.prepare({...f.input,actionKey:'other-prepare',admissionId:'other-admission'},f.worker)).rejects.toThrow('Submission key');
+  expect(f.delivery.list({},owner).items).toHaveLength(1);
+ }finally{f.cleanup();}
+});
+
 test('final Author validation fails durably when admission awaits a directory change',async()=>{
  const f=fixture();try{
   const {id}=await f.delivery.prepare(f.input,f.worker);await f.stage(id);
-  f.setAdmissionWait(async()=>{f.state.authorHash='9'.repeat(40);});
+  f.setAdmissionWait(async()=>{f.state.authorHash='9'.repeat(64);});
   await expect(f.delivery.submit(id,owner)).rejects.toThrow('Author');
   f.reopen();expect(f.delivery.detail(id,owner).status).toBe('failed');
   expect(f.delivery.pendingFor(f.input.pursuitId)).toBe(false);expect(f.state.submits).toBe(0);
@@ -279,7 +296,7 @@ test.each([false,true])('forget scrubs private error details even when an except
   f.delivery.cleanupWithdrawn();f.reopen();
   const record=f.delivery.detail(id,owner);expect(record.payload).toBeNull();expect(record.withdrawn).toBe(true);
   expect(record.observation).not.toContain(privateReason);
-  expect(readFileSync(join(f.dir,'mind-delivery.sqlite')).includes(Buffer.from('private-intent-marker'))).toBe(false);
+  expect(readFileSync(join(f.dir,'mind.sqlite')).includes(Buffer.from('private-intent-marker'))).toBe(false);
  }finally{f.cleanup();}
 });
 

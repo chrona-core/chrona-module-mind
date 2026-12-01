@@ -4,14 +4,15 @@ export interface CoreAccess {
   subject: string;
   role: "owner" | "application" | "runtime";
   scopes: Scope[];
-  execution?: { actor: string; runRef: string };
+  execution?: { actor: string; runRef: string; visibilityRevision?: number };
   /** Trusted semantic admission adapter only; never read from tool arguments or Caller JSON. */
   semanticAdmission?: { digest: string };
 }
 export interface Versioned { id: string; revision: number; createdAt: string; updatedAt: string }
 export interface Suppression { until: string; reason: "rejected" | "repeated-not-useful"; feedbackId: string }
 export interface Evidence extends Versioned {
-  sourceIdentity: string; epoch: string; eventId: string; cursor: string;
+  sourceIdentity: string; sourceKind?: "chat" | "application"; epoch: string; eventId: string; cursor: string;
+  observationPoint?: string;
   object: { kind: string; id: string; revision: number };
   kind: "message" | "operation" | "result" | "correction" | "retract" | "scope-change";
   scope: Scope; actor: "user" | "assistant" | "application";
@@ -28,16 +29,29 @@ export interface Understanding extends Versioned {
   status: "active" | "candidate" | "needs-review" | "retracted";
   visibilityRevision: number; expiresAt?: string; suppression?: Suppression;
 }
+export type FollowUpDecision = 'start' | 'pause' | 'cancel';
+export type PursuitFollowUp = {
+  phase: 'proposed' | 'sending' | 'waiting' | 'closed'; key?: string; session?: string;
+  notifyModuleId?: string; sourceModuleId?: string; sourceAdmission?: string; receipt?: string; deadline?: string;
+  hours?: number; timeout?: FollowUpDecision;
+};
 export type WaitFor = "user" | "permission" | "external" | "provider" | "budget" | "verification";
 export type PursuitStatus = "candidate" | "active" | "waiting" | "done" | "ended";
 export interface Responsibility { actor: string; runRef: string; claimedRevision: number; stopRequested: boolean }
+export type ResultAssertion = { moduleId: string; tool: string; params: Record<string, unknown>; path: string[]; equals: string | number | boolean | null };
+export type StoredResultAssertion = Omit<ResultAssertion, "params"> & { argsDigest: string };
 export interface Pursuit extends Versioned {
-  semanticKey: string; goal: string; completionCriteria: string[]; scope: Scope;
+  semanticKey: string; goal: string; completionCriteria: string[]; resultAssertions?: StoredResultAssertion[]; scope: Scope;
   reason: "explicit-goal" | "unfinished-commitment" | "important-blocker" | "improvement";
   evidenceRefs: string[]; understandingRefs: string[]; status: PursuitStatus;
+  nextStage?: 'development';
+  followUp?: PursuitFollowUp;
   paused: boolean; waitFor?: WaitFor; waitReason?: string; nextStep?: string; nextCheckAt?: string;
+  wakeOnResultOf?: string; resultWaitSince?: string; decisionRevision?: number;
+  watchFields?: string[];
+  capabilityWait?: { target: string; baseline: string | null };
   currentActor?: Responsibility; artifactRefs: string[]; suppression?: Suppression;
-  verification?: { at: string; method: string; originalReceiptRef: string; runRef: string };
+  verification?: { at: string; method: string; originalReceiptRef: string; runRef: string; foregroundAnswered?: true };
   visibilityRevision: number;
 }
 export interface SourceCheckpoint {
@@ -51,6 +65,8 @@ export interface ProgressCandidate extends Versioned {
   actor: string; runRef: string; actionKey: string; evidenceRefs: string[];
   summary: string; artifactRefs: string[]; originalReceiptRef: string;
   desiredStatus: "active" | "waiting" | "done"; waitFor?: WaitFor; nextStep?: string; waitReason?: string;
+  wakeOnResultOf?: string; uncertainty?: string; nextCheckAt?: string; watchFields?: string[]; wakeOnCapability?: string;
+  nextStage?: 'development';
   state: "pending" | "applied" | "stale" | "rejected";
 }
 export interface ActionRecord {
@@ -66,6 +82,7 @@ export interface UserFeedback extends Versioned {
 }
 export interface CoreSettings {
   revision: number; enabled: boolean; learningEnabled: boolean; notifyEnabled: boolean; autoSubmit: boolean;
+  followUpEnabled?: boolean; followUpHours?: number; followUpTimeout?: FollowUpDecision;
   organizerProviderId?: string; organizerModel?: string; mainProviderId?: string; mainModel?: string;
   timezone: string; quietStart: string; quietEnd: string;
   eventRetentionDays: number; diagnosticRetentionDays: number;
@@ -101,21 +118,24 @@ export interface RememberInput extends Mutation {
   supportingRefs: string[]; opposingRefs?: string[]; expiresAt?: string;
 }
 export interface PursueInput extends Mutation {
+  nextStage?: 'development';
   id?: string; expectedRevision: number; semanticKey: string; goal: string;
-  completionCriteria: string[]; scope: Scope; reason: Pursuit["reason"];
+  completionCriteria: string[]; resultAssertions?: ResultAssertion[]; scope: Scope; reason: Pursuit["reason"];
   evidenceRefs: string[]; understandingRefs?: string[]; nextStep?: string;
 }
-export interface ClaimInput extends Mutation { pursuitId: string; expectedRevision: number }
-export interface ReleaseInput extends ClaimInput { runRef: string; executionStopped: boolean; effectsReconciled: boolean }
+export interface ClaimInput extends Mutation { pursuitId: string; expectedRevision: number; preserveResultWait?: boolean; preservePermissionWait?: boolean }
+export interface ReleaseInput extends ClaimInput { runRef: string; executionStopped: boolean; effectsReconciled: boolean; interruptedByUpgrade?: boolean }
+export const UPGRADE_INTERRUPTED_WAIT = '旧执行已随升级停止。请核实原动作结果后再继续。';
 export interface ProgressInput extends ClaimInput {
-  summary: string; artifactRefs: string[]; originalReceiptRef: string;
+  nextStage?: 'development';
+  summary: string; artifactRefs?: string[]; originalReceiptRef?: string; uncertainty?: string;
   evidenceRefs: string[]; desiredStatus: "active" | "waiting" | "done";
-  nextStep?: string; waitReason?: string; waitFor?: WaitFor;
+  nextStep?: string; waitReason?: string; waitFor?: WaitFor; wakeOnResultOf?: string; nextCheckAt?: string; watchFields?: string[]; wakeOnCapability?: string;
 }
 /** Constructed by runtime after persisted tool-result and artifact inspection; never passed through tool JSON. */
 export interface VerifiedProgress {
   candidateReceipt: string; runRef: string; originalReceiptRef: string;
-  artifactRefs: string[]; method: string; criteriaSatisfied: boolean; executionTerminal: boolean;
+  artifactRefs: string[]; method: string; criteriaSatisfied: boolean; executionTerminal: boolean; foregroundAnswered?: true; resultWaitSince?: string; capabilityBaseline?: string | null;
 }
 export interface ApplyProgressInput extends Mutation { candidateId: string; expectedRevision: number; verified: VerifiedProgress }
 export interface ControlInput extends Mutation {
@@ -133,7 +153,7 @@ export type ForgetTarget =
   | { kind: "session"; sessionId: string };
 export interface ForgetInput extends Mutation { target: ForgetTarget }
 export interface GuardActionInput extends ClaimInput { target: string; arguments: unknown }
-export interface ContextInput { query?: string; scope: Scope; limit?: number; maxBytes?: number }
+export interface ContextInput { query?: string; scope: Scope; limit?: number; maxBytes?: number; includeEvidence?: boolean }
 export interface ContextResult {
   revision: number; visibilityRevision: number; understandings: Understanding[];
   pursuits: Pursuit[]; evidence: Evidence[]; feedback: UserFeedback[]; checkpoints: SourceCheckpoint[];

@@ -80,6 +80,13 @@ function sourcedResult(f: ReturnType<typeof setup>, key: string, link: EvidenceL
 }
 
 describe("Mind bounded notification adapter", () => {
+  test("a verified foreground answer remains quiet after reconciliation", async () => {
+    const f = setup(); f.settings({ notifyEnabled: true });
+    const p = f.result("foreground-answered");
+    f.store.update(tx => tx.put("pursuit", { ...p, currentActor: undefined, verification: { ...p.verification!, foregroundAnswered: true } }));
+    await f.adapter.sync(noon);
+    expect(f.calls).toHaveLength(0);
+  });
   for (const link of ["direct", "supporting", "opposing"] as const) {
     test.each(["missing", "gap", "epoch", "scope", "flagged-gap"] as const)(`${link} evidence requires current complete coverage (%s) before discovery and after async resolution`, async failure => {
       const f = setup(); f.settings({ notifyEnabled: true });

@@ -24,14 +24,14 @@ function fixture(){
  const worker:CoreAccess={subject:'mind',role:'runtime',scopes:[{sessionId:'session'}],execution:{actor:'mind',runRef:e.runId}};
  const claimed=service.claim({pursuitId:p.id,actionKey:'claim',expectedRevision:p.revision,expectedVisibilityRevision:0},worker).value as Pursuit;e.revision=claimed.revision;journal.save(e);
  const input:DeliveryPrepare={pursuitId:p.id,expectedRevision:claimed.revision,expectedVisibilityRevision:0,actionKey:'delivery',author,admissionId:'admission',requestKey:'original-key',items:[{name:'calendar',dir:'packages/calendar-stage/source',intent:{changes:['Calendar capability'],preserves:['Original data']},materialDigest:'c'.repeat(64)}],criteria:['Verify actual calendar']};
- const receipt={receiptId:'receipt',admissionId:input.admissionId,requestKey:input.requestKey,submitter:author,state:'pending_approval',approvalId:'approval',members:[{name:'calendar',moduleId:'calendar-id',hash:'d'.repeat(40),versionId:'version',expectedActiveHash:null,materialDigest:input.items[0]!.materialDigest,status:'pending_review',selected:false}]};
+ const receipt={receiptId:'receipt',admissionId:input.admissionId,requestKey:input.requestKey,submitter:author,state:'pending_approval',approvalId:'approval',member:{name:'calendar',moduleId:'calendar-id',hash:'d'.repeat(40),versionId:'version',expectedActiveHash:null,materialDigest:input.items[0]!.materialDigest,status:'pending_review',selected:false}};
  const state={submits:0,queries:[] as unknown[],lost:false,admission:undefined as undefined|(()=>void),directory:undefined as undefined|(()=>void)};
  const call:CoreCall=async(target,args)=>{
   if(target==='modules.receipt'){state.queries.push('receiptId'in args?{receiptId:args.receiptId}:{admissionId:args.admissionId,requestKey:args.key});return structuredClone(receipt);}
   if(target==='modules.list'){state.directory?.();return {items:[{id:author.moduleId,name:'author',status:'active',activeHash:author.hash}],nextCursor:null};}
   if(typeof target==='object'&&target.moduleId===author.moduleId){
    if(target.tool==='submit'){state.submits++;if(state.lost)throw Error('original reply lost');return structuredClone(receipt);}
-   if(target.tool==='receipt'){state.queries.push(JSON.parse(args.input as string));return structuredClone(receipt);}
+   if(target.tool==='receipt'){state.queries.push(args.input);return structuredClone(receipt);}
   }throw Error('Unexpected gateway call');
  };
  const options={worker:(run:string)=>journal.all().find(e=>e.runId===run),verifyAdmission:async()=>{state.admission?.();}};
@@ -53,7 +53,7 @@ test('SQLite handoff with live supporting and opposing evidence permits unchange
   const r=await f.delivery.prepare(f.input,f.worker);expect(await f.stage()).toBe(1);f.reopen();
   f.service.release({actionKey:'release',pursuitId:f.input.pursuitId,expectedRevision:f.input.expectedRevision,expectedVisibilityRevision:0,runRef:f.worker.execution!.runRef,executionStopped:true,effectsReconciled:true},f.worker);
   expect((await f.delivery.submit(r.id,owner)).receipt!.receiptId).toBe('receipt');expect(f.state.submits).toBe(1);
-  expect(readFileSync(join(f.dir,'mind-delivery.sqlite')).subarray(0,15).toString()).toBe('SQLite format 3');
+  expect(readFileSync(join(f.dir,'mind.sqlite')).subarray(0,15).toString()).toBe('SQLite format 3');
  }finally{f.close();}
 });
 
@@ -113,9 +113,9 @@ test('a pursuit-only saved basis cannot bypass current understanding dependencie
  const f=fixture();try{
   const r=await f.delivery.prepare(f.input,f.worker);expect(await f.stage()).toBe(1);
   // Seed the pre-fix pursuit-only digest to exercise stale persisted review, through SQLite.
-  const {Database}=await import('bun:sqlite'),db=new Database(join(f.dir,'mind-delivery.sqlite'));
+  const {Database}=await import('bun:sqlite'),db=new Database(join(f.dir,'mind.sqlite'));
   try{
-   const p=f.service.detail({kind:'pursuit',id:f.input.pursuitId},owner),{revision,updatedAt,currentActor,...basis}=p;
+   const p=f.service.detail({kind:'pursuit',id:f.input.pursuitId},owner),{revision:_revision,updatedAt:_updatedAt,currentActor:_currentActor,...basis}=p;
    const old=f.delivery.detail(r.id,owner);old.pursuitBasis=coreDigest(basis);
    db.query('UPDATE delivery SET body=? WHERE id=?').run(JSON.stringify(old),r.id);
   }finally{db.close();}

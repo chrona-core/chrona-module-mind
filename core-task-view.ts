@@ -34,6 +34,7 @@ export function taskGoal(goal: string) {
 type TaskSources = {
   chatIdentity: () => string | undefined;
   deliveries?: Pick<CoreDelivery, 'list' | 'detail'>;
+  readApprovals?: (pursuitId: string) => { status: string; reason?: string; revision: number }[];
 };
 type DeliveryView = ReturnType<CoreDelivery['list']>['items'][number] & { updatedAt: string };
 type Operation = { operation: string; status: string; at: string; observation?: string; needsDecision?: boolean };
@@ -68,7 +69,7 @@ function lastActivity(p: Pursuit, runs: Execution[], operations: Operation[], pr
   if (progressAt) dates.push(progressAt);
   return dates.sort().at(-1);
 }
-function conversationId(state: CoreState, p: Pursuit, chatIdentity: string | undefined) {
+export function taskConversationId(state: CoreState, p: Pursuit, chatIdentity: string | undefined) {
   // Evidence refs preserve association order when later evidence is merged into a pursuit.
   // Missing/expired/retracted origins cannot safely be reconstructed from scrubbed journals.
   for (const ref of p.evidenceRefs) {
@@ -78,8 +79,13 @@ function conversationId(state: CoreState, p: Pursuit, chatIdentity: string | und
   }
   return undefined;
 }
+export function latestTaskProgress(state: CoreState, p: Pursuit) {
+  return state.candidates.filter(c => c.pursuitId === p.id && c.state === 'applied')
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).at(0);
+}
 function taskStatus(p: Pursuit) {
   if (p.status === 'ended') return 'ended';
+  if (p.followUp?.phase === 'waiting') return 'waiting';
   return p.paused ? 'paused' : p.status;
 }
 type Control = {
@@ -120,15 +126,21 @@ export class CoreTaskView {
     const taskRuns = runs.filter(e => ['pursuit', 'opportunity'].includes(e.purpose) && e.subject === p.id)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     const taskDeliveries = deliveries.filter(d => d.pursuitId === p.id);
-    const progress = state.candidates.filter(c => c.pursuitId === p.id && c.state === 'applied')
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).at(0);
+    const progress = latestTaskProgress(state, p);
     const operations = taskOperations(state, p, taskRuns, taskDeliveries);
+    const read = this.sources.readApprovals?.(p.id).at(-1);
+    const waitingRead = read && p.revision <= read.revision + 1 && taskStatus(p) === 'active';
+    const readWait = waitingRead && (read.status === 'unknown' && read.reason === 'awaiting-read-approval'
+      ? { waitFor: 'permission', waitReason: '等待批准此次应用读取', nextStep: '在审批中处理此次读取。' }
+      : read.reason === 'read-denied' || read.reason === 'read-expired'
+        ? { waitFor: 'user', waitReason: read.reason === 'read-expired' ? '此次读取的审批已过期' : '此次读取已被拒绝', nextStep: '继续任务可重新申请读取。' }
+        : undefined);
     return {
       id: p.id, revision: p.revision, visibilityRevision: state.visibilityRevision, title: taskTitle(p.goal), goal: taskGoal(p.goal),
-      status: taskStatus(p), waitFor: p.waitFor, waitReason: p.waitReason, nextStep: p.nextStep,
+      status: readWait ? 'waiting' : taskStatus(p), waitFor: p.waitFor, waitReason: p.waitReason, nextStep: p.nextStep, ...readWait,
       lastActivity: lastActivity(p, taskRuns, operations, progress?.updatedAt),
       summary: progress?.summary || taskRuns.at(0)?.summary || (p.currentActor ? '正在继续处理任务' : '任务已保留，等待下一步'),
-      conversationId: conversationId(state, p, this.sources.chatIdentity()), artifactRefs: p.artifactRefs, operations,
+      conversationId: taskConversationId(state, p, this.sources.chatIdentity()), artifactRefs: p.artifactRefs, operations,
       details: {
         goal: p.goal, completionCriteria: p.completionCriteria, currentActor: p.currentActor,
         runs: taskRuns.map(e => ({ id: e.runId, status: e.status, terminalStatus: e.terminalStatus, createdAt: e.createdAt, error: e.error })),

@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import {redactSensitiveText} from './core-redaction';
 import { CoreMindStore, CoreTransaction, canonical, coreDigest, evidenceId, objectRetractionId, sessionRetractionId } from "./core-store";
 import { isChatEvidence } from "./core-sources";
-import { CoreError, type ActionRecord, type ApplyProgressInput, type ClaimInput, type ContextInput, type ContextResult,
+import { transitionPursuit, type FollowUpEvent } from "./core-pursuit-transition";
+import { CoreError, UPGRADE_INTERRUPTED_WAIT, type ActionRecord, type ApplyProgressInput, type ClaimInput, type ContextInput, type ContextResult,
   type ControlInput, type CoreAccess, type CoreRecords, type CoreSettings, type Evidence, type FeedbackInput,
   type ForgetInput, type GuardActionInput, type IngestBatch, type Mutation, type OverviewInput, type OverviewResult,
   type ProgressInput, type PursueInput, type Pursuit, type Receipt, type RecordKind, type ReleaseInput,
@@ -11,8 +12,21 @@ import { CoreError, type ActionRecord, type ApplyProgressInput, type ClaimInput,
 const fail = (code: CoreError["code"], message: string): never => { throw new CoreError(code, message); };
 const unique = (values: string[]) => [...new Set(values)];
 const DAY = 86_400_000;
+const independentOperation = (e?: Evidence) => e?.sourceKind === "application" && e.actor === "application" && e.kind === "operation" && !e.origin.pursuitId;
+function observedOperationsOnly(tx: CoreTransaction, refs: string[]) {
+  return refs.length > 0 && refs.every(id => independentOperation(tx.get("evidence", id)));
+}
+function preservesResultWait(p: Pursuit, input: ClaimInput): boolean {
+  return p.status === "waiting" && (p.waitFor === "permission" && !!(input.preservePermissionWait || input.preserveResultWait) ||
+    p.waitFor === "external" && !!(p.wakeOnResultOf || p.nextCheckAt || p.capabilityWait) && !!input.preserveResultWait);
+}
 export const scopeCovers = (outer: Scope, inner: Scope): boolean =>
   (!outer.projectId || outer.projectId === inner.projectId) && (!outer.sessionId || outer.sessionId === inner.sessionId);
+export function upgradeWait(p: Pursuit, interruptedByUpgrade?: boolean): Partial<Pursuit> {
+  if (interruptedByUpgrade && !p.paused && (p.status === 'active' || p.status === 'candidate' || p.status === 'waiting' && !p.waitFor))
+    return { status: 'waiting', waitFor: 'user', waitReason: UPGRADE_INTERRUPTED_WAIT };
+  return {};
+}
 export function scopeValid(scope: unknown): asserts scope is Scope {
   if (!scope || typeof scope !== "object" || Array.isArray(scope) || Object.keys(scope).some(k => k !== "projectId" && k !== "sessionId")) fail("INVALID_INPUT", 'Invalid scope: use {}, {projectId:"id"}, {sessionId:"id"}, or both; no other keys');
   for (const value of Object.values(scope as Record<string,unknown>)) text(value, "scope identifier", 512);
@@ -48,19 +62,26 @@ export class CoreMindService {
   private mutate<T>(operation: string, input: Mutation, access: CoreAccess, apply: (tx: CoreTransaction, now: string) => T,
     beforeReceipt?: (tx: CoreTransaction) => void): Receipt<T> {
     authorized(access); text(input.actionKey, "actionKey", 512);
-    if (access.role !== 'owner' && ['remember','pursue','control','feedback'].includes(operation)
-      && access.semanticAdmission?.digest !== coreDigest({operation,input})) {
+    const needsAdmission = access.role !== 'owner' && ['remember','pursue','control','feedback'].includes(operation);
+    const admitted = needsAdmission && access.semanticAdmission?.digest === coreDigest({operation,input});
+    if (needsAdmission && !admitted)
       fail('FORBIDDEN','A grounded independent semantic admission is required; a live user reference alone does not authorize its claimed meaning');
-    }
     const now = this.now();
     return this.store.update(tx => {
       tx.authorizeValue(input, scope => authorized(access, scope));
       beforeReceipt?.(tx);
       return tx.receipt({ subject: access.subject, actionKey: input.actionKey,
         args: { operation, input, role: access.role, execution: access.execution ?? null }, now,
-        apply: () => { version(tx.meta().visibilityRevision, input.expectedVisibilityRevision); return apply(tx, now); },
+        apply: () => {
+          if (!admitted) this.checkVisibility(tx, input, access);
+          return apply(tx, now);
+        },
         authorizeCached: value => tx.authorizeValue(value, scope => authorized(access, scope)) });
     });
+  }
+  private checkVisibility(tx: CoreTransaction, input: Mutation, access: CoreAccess) {
+    if (access.execution?.visibilityRevision === undefined || access.execution.visibilityRevision !== input.expectedVisibilityRevision)
+      version(tx.meta().visibilityRevision, input.expectedVisibilityRevision);
   }
   private active(tx: CoreTransaction, learning = false) {
     const settings = tx.settings();
@@ -212,7 +233,8 @@ export class CoreMindService {
   pursue(input: PursueInput, access: CoreAccess) {
     return this.mutate("pursue", input, access, (tx, now) => {
       this.active(tx); authorized(access, input.scope); text(input.goal, "goal"); text(input.semanticKey, "semanticKey", 512);
-      this.validatePursuit(input);
+      this.validatePursuit(input, access);
+      if(input.nextStage !== undefined && input.nextStage !== 'development') fail('INVALID_INPUT','Unknown pursuit stage');
       const semanticKey = coreDigest([input.scope, input.semanticKey]);
       const duplicate = tx.list("pursuit").find(p => p.semanticKey === semanticKey && canonical(p.scope) === canonical(input.scope) && p.status !== "ended");
       const existing = input.id ? get(tx, "pursuit", input.id) : duplicate;
@@ -223,13 +245,93 @@ export class CoreMindService {
         if (existing.paused || existing.status === "ended") fail("CONFLICT", "Paused or ended pursuit requires explicit control");
       } else version(0, input.expectedRevision);
       const { evidenceRefs, understandingRefs } = this.pursuitEvidence(tx, input, access, now);
+      if (!existing && input.reason === "improvement" && observedOperationsOnly(tx, evidenceRefs)) {
+        const refs = canonical(unique(evidenceRefs).sort());
+        const matches = tx.list("pursuit").filter(p => p.reason === "improvement" && p.status !== "ended" && p.status !== "done" &&
+          canonical(p.scope) === canonical(input.scope) && canonical([...p.evidenceRefs].sort()) === refs);
+        if (matches.length === 1) return matches[0]!;
+      }
       const item = this.assemblePursuit(tx, input, { existing, semanticKey, evidenceRefs, understandingRefs, now });
       tx.put("pursuit", item); return item;
     });
   }
-  private validatePursuit(input: PursueInput): void {
+  recordFinding(input: Pick<PursueInput, 'actionKey' | 'expectedVisibilityRevision' | 'semanticKey' | 'goal' | 'completionCriteria' | 'scope' | 'evidenceRefs'> & { askInOrigin?: boolean },
+    access: CoreAccess, runEvidence: readonly string[]) {
+    return this.mutate('recordFinding', input, access, (tx, now) => {
+      this.active(tx, true);
+      if (access.role !== 'runtime' || !access.execution) fail('FORBIDDEN', 'A current Mind understanding execution is required');
+      version(tx.meta().visibilityRevision, input.expectedVisibilityRevision);
+      authorized(access, input.scope);
+      text(input.goal, 'goal'); text(input.semanticKey, 'semanticKey', 512);
+      const finding: PursueInput = { ...input, expectedRevision: 0, reason: 'improvement' };
+      this.validatePursuit(finding, access);
+      const { evidenceRefs, understandingRefs } = this.pursuitEvidence(tx, finding, access, now);
+      if (evidenceRefs.some(id => !runEvidence.includes(id))) fail('FORBIDDEN', 'Finding must use evidence from the current understanding execution');
+      const semanticKey = coreDigest([input.scope, input.semanticKey]);
+      const refs = canonical([...evidenceRefs].sort());
+      const normalizedGoal = input.goal.trim();
+      const existing = tx.list('pursuit').find(p => p.status !== 'ended' && canonical(p.scope) === canonical(input.scope) &&
+        (p.semanticKey === semanticKey || p.goal.trim() === normalizedGoal &&
+          (p.reason === 'explicit-goal' || p.status === 'done' || canonical([...p.evidenceRefs].sort()) === refs)));
+      if (existing) return existing;
+      const item = this.assemblePursuit(tx, finding, { semanticKey, evidenceRefs, understandingRefs, now });
+      item.paused = true;
+      item.waitReason = '发现问题，等待你决定是否跟进';
+      if (input.askInOrigin && tx.settings().followUpEnabled && item.scope.sessionId && evidenceRefs.some(id => {
+        const e = get(tx, 'evidence', id);
+        return e.sourceKind === 'chat' && e.actor === 'user' && e.origin.rootId === item.scope.sessionId;
+      })) item.followUp = { phase: 'proposed' };
+      tx.put('pursuit', item);
+      return item;
+    });
+  }
+  followUpRoute(key: string, session: string, reply = false) {
+    return this.store.inspect(tx => {
+      const settings = tx.settings();
+      if (!settings.enabled || settings.restoreBlocked || (!reply && !settings.followUpEnabled)) return;
+      const pursuit = tx.get('pursuit', key.slice('mind-follow-up:'.length));
+      const route = pursuit?.followUp;
+      if (!route || (route.phase !== 'sending' && !(reply && route.phase === 'waiting')) || route.key !== key || pursuit.scope.sessionId !== session) return;
+      this.linked(tx, pursuit.evidenceRefs, { role: 'runtime', scopes: [{}], subject: 'mind:runtime' }, pursuit.scope);
+      return pursuit.followUp;
+    });
+  }
+  followUp(id: string, expectedRevision: number, event: FollowUpEvent, access: CoreAccess) {
+    privileged(access, 'runtime');
+    const mutation = { id, expectedRevision, event, expectedVisibilityRevision: this.store.inspect(tx => tx.meta().visibilityRevision),
+      actionKey: `follow-up:${id}:${expectedRevision}:${coreDigest(event)}` };
+    return this.mutate('followUp', mutation, access, (tx, now) => {
+      this.active(tx);
+      const p = get(tx, 'pursuit', id);
+      version(p.revision, expectedRevision);
+      if (event.kind === 'sending' && !tx.settings().followUpEnabled) fail('CONFLICT', 'Follow-up is disabled');
+      this.linked(tx, p.evidenceRefs, access, p.scope);
+      const next = transitionPursuit(p, event);
+      next.revision++;
+      next.updatedAt = now;
+      tx.put('pursuit', next);
+      return next;
+    });
+  }
+  private validatePursuit(input: PursueInput, access: CoreAccess): void {
     if (!Array.isArray(input.completionCriteria) || !input.completionCriteria.length || input.completionCriteria.length > 30) fail("INVALID_INPUT", "Pursuit needs bounded completion criteria");
     input.completionCriteria.forEach(item => text(item, "completion criterion"));
+    if (input.resultAssertions !== undefined) {
+      if (access.role !== 'owner') fail('FORBIDDEN', 'Only the owner can define exact result assertions');
+      if (!Array.isArray(input.resultAssertions) || input.resultAssertions.length !== input.completionCriteria.length ||
+          input.resultAssertions.some(assertion => !assertion || typeof assertion !== 'object' ||
+            typeof assertion.moduleId !== 'string' || !assertion.moduleId || assertion.moduleId.length > 128 ||
+            typeof assertion.tool !== 'string' || !assertion.tool || assertion.tool.length > 64 ||
+            !assertion.params || typeof assertion.params !== 'object' || Array.isArray(assertion.params) ||
+            Buffer.byteLength(canonical(assertion.params)) > 4096 ||
+            !Array.isArray(assertion.path) || assertion.path.length > 12 ||
+            assertion.path.some(segment => typeof segment !== 'string' || segment.length > 256) ||
+            !(assertion.equals === null || typeof assertion.equals === 'boolean' || Number.isFinite(assertion.equals) ||
+              typeof assertion.equals === 'string' && assertion.equals.length <= 4096)))
+        fail('INVALID_INPUT', 'Each completion criterion needs one bounded exact result assertion');
+      const identity = (assertion: NonNullable<PursueInput['resultAssertions']>[number]) => coreDigest([assertion.moduleId, assertion.tool, assertion.params]);
+      if (new Set(input.resultAssertions.map(identity)).size !== 1) fail('INVALID_INPUT', 'Result assertions must share the original read identity');
+    }
     if (!["explicit-goal", "unfinished-commitment", "important-blocker", "improvement"].includes(input.reason)) fail("INVALID_INPUT", "A continuing outcome is required");
   }
   private pursuitEvidence(tx: CoreTransaction, input: PursueInput, access: CoreAccess, now: string) {
@@ -237,8 +339,10 @@ export class CoreMindService {
     if (!evidenceRefs.length) fail("INVALID_INPUT", "Pursuit needs source evidence");
     this.linked(tx, evidenceRefs, access, input.scope);
     if (input.reason === "improvement") {
-      const independent = new Set(this.refs(tx, evidenceRefs, access).filter(e => e.actor === "user" && !e.origin.pursuitId && !e.origin.runId).map(e => `${e.sourceIdentity}:${e.origin.rootId}`));
-      if (independent.size < 3) fail("CONFLICT", "Unrequested improvement needs three independent user roots; explicit requests use explicit-goal");
+      const grounded = this.refs(tx, evidenceRefs, access).some(e => !e.origin.pursuitId && (
+        e.actor === "user" || independentOperation(e)
+      ));
+      if (!grounded) fail("CONFLICT", "Improvement needs user evidence or an observed application operation");
     }
     const understandingRefs = input.understandingRefs ?? [];
     for (const id of understandingRefs) {
@@ -255,9 +359,15 @@ export class CoreMindService {
       completionCriteria: input.completionCriteria, scope: input.scope, reason: input.reason,
       evidenceRefs: unique([...(existing?.evidenceRefs ?? []), ...evidenceRefs]), understandingRefs: unique(understandingRefs),
       status: existing ? "waiting" : "candidate", paused: false, artifactRefs: existing?.artifactRefs ?? [],
-      visibilityRevision: tx.meta().visibilityRevision, ...(input.nextStep ? { nextStep: input.nextStep } : {}) };
+      visibilityRevision: tx.meta().visibilityRevision, ...(input.nextStage ? {nextStage:input.nextStage} : {}), ...(input.nextStep ? { nextStep: input.nextStep } : {}) };
     if (item.currentActor) item.currentActor.stopRequested = true; // Changed goal invalidates the old execution plan.
+    if (item.waitFor === "external") {
+      delete item.waitFor; delete item.wakeOnResultOf; delete item.resultWaitSince; delete item.nextCheckAt; delete item.watchFields; delete item.capabilityWait;
+    }
     delete item.verification;
+    if (input.resultAssertions) item.resultAssertions = input.resultAssertions.map(({ params, moduleId, tool, path, equals }) =>
+      ({ moduleId, tool, path, equals, argsDigest: coreDigest(params) }));
+    else if (existing && canonical([existing.goal, existing.completionCriteria]) !== canonical([input.goal, input.completionCriteria])) delete item.resultAssertions;
     return item;
   }
   claim(input: ClaimInput, access: CoreAccess) {
@@ -267,7 +377,11 @@ export class CoreMindService {
       if (p.currentActor || p.paused || ["done", "ended"].includes(p.status)) fail("CONFLICT", "Responsibility is occupied, paused or closed");
       this.refs(tx,p.evidenceRefs,access);
       if (p.suppression && p.suppression.until > now) fail("CONFLICT", "User feedback suppresses this topic; explicit restart or resume required");
-      p.revision++; p.updatedAt = now; p.status = "active";
+      p.revision++;
+      if (!preservesResultWait(p, input)) {
+        p.updatedAt = now;
+        p.status = "active";
+      }
       p.currentActor = { ...binding, claimedRevision: p.revision, stopRequested: false };
       tx.put("pursuit", p); return p;
     });
@@ -276,23 +390,66 @@ export class CoreMindService {
     privileged(access, "runtime");
     return this.mutate("release", input, access, (tx, now) => {
       const p = get(tx, "pursuit", input.pursuitId); authorized(access, p.scope); version(p.revision, input.expectedRevision);
-      if (p.currentActor?.runRef !== input.runRef || !input.executionStopped || !input.effectsReconciled) fail("CONFLICT", "Original execution and outstanding effects must be reconciled before release");
-      delete p.currentActor; p.revision++; p.updatedAt = now; tx.put("pursuit", p); return p;
+      const ownsRun = p.currentActor?.runRef === input.runRef;
+      if ((!ownsRun && !(input.interruptedByUpgrade && !p.currentActor)) || !input.executionStopped || !input.effectsReconciled)
+        fail("CONFLICT", "Original execution and outstanding effects must be reconciled before release");
+      delete p.currentActor; p.revision++;
+      Object.assign(p, upgradeWait(p, input.interruptedByUpgrade));
+      if (!preservesResultWait(p, input)) p.updatedAt = now;
+      tx.put("pursuit", p); return p;
     });
   }
   progress(input: ProgressInput, access: CoreAccess) {
-    return this.mutate("progress", input, access, (tx, now) => {
+    if (input.artifactRefs !== undefined && !Array.isArray(input.artifactRefs)) fail('INVALID_INPUT', 'Artifact references must be an array');
+    const artifactRefs = input.artifactRefs ?? [];
+    const mutation = { ...input, artifactRefs };
+    return this.mutate("progress", mutation, access, (tx, now) => {
       const p = this.owned(tx, input, access); this.linked(tx, input.evidenceRefs, access, p.scope);
-      text(input.summary, "progress summary"); text(input.originalReceiptRef, "original action receipt", 2048);
+      text(input.summary, "progress summary");
+      if (input.uncertainty !== undefined) text(input.uncertainty, "key uncertainty", 2048);
       if (!["active", "waiting", "done"].includes(input.desiredStatus) || !input.evidenceRefs.length) fail("INVALID_INPUT", "Progress needs evidence and a valid result status");
+      if (input.originalReceiptRef !== undefined || input.desiredStatus === "done" || artifactRefs.length)
+        text(input.originalReceiptRef, "original action receipt", 2048);
+      const originalReceiptRef = input.originalReceiptRef ?? `evidence:${coreDigest(unique(input.evidenceRefs).sort())}`;
       if (input.waitFor !== undefined && (input.desiredStatus !== "waiting" || !["user","permission","external","provider","budget","verification"].includes(input.waitFor))) fail("INVALID_INPUT","Invalid waiting category");
-      input.artifactRefs.forEach(ref => text(ref, "artifact reference", 2048));
+      if(input.nextStage !== undefined && (input.nextStage !== 'development' || input.desiredStatus !== 'active' || !input.evidenceRefs.length)) fail('INVALID_INPUT','Development needs active progress with evidence');
+      if (input.wakeOnResultOf !== undefined) {
+        if (input.waitFor !== "external" || typeof input.wakeOnResultOf !== "string" || !p.evidenceRefs.includes(input.wakeOnResultOf))
+          fail("INVALID_INPUT", "Result wait needs an external wait and an original evidence reference linked to the pursuit");
+        const anchor = get(tx, "evidence", input.wakeOnResultOf);
+        if (anchor.sourceKind !== "chat" && anchor.sourceKind !== "application" || anchor.actor !== "user" && anchor.kind !== "operation")
+          fail("INVALID_INPUT", "Result wait must reference an original request or operation from a result-reporting source");
+        text(input.waitReason, "reason for waiting");
+      }
+      if (input.wakeOnCapability !== undefined) {
+        if (input.waitFor !== 'external' || typeof input.wakeOnCapability !== 'string' || input.wakeOnCapability.length > 160 ||
+          !/^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*$/.test(input.wakeOnCapability) || input.wakeOnResultOf || input.nextCheckAt)
+          fail('INVALID_INPUT', 'Capability wait requires one exact module.tool and an external wait');
+        text(input.waitReason, 'reason for waiting');
+      }
+      if (input.nextCheckAt !== undefined) {
+        if (input.waitFor !== "external" || typeof input.nextCheckAt !== "string" || !Number.isFinite(Date.parse(input.nextCheckAt)) || Date.parse(input.nextCheckAt) <= Date.parse(now) ||
+          !originalReceiptRef.startsWith("mind-application:") || !input.watchFields)
+          fail("INVALID_INPUT", "A timed external check needs a future time, the original application read artifact and decision-relevant watch fields");
+        text(input.waitReason, "reason for waiting");
+      }
+      if (input.watchFields !== undefined && (!input.nextCheckAt || !Array.isArray(input.watchFields) || !input.watchFields.length || input.watchFields.length > 8 ||
+        input.watchFields.some(path => typeof path !== "string" || path.length > 128 || !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(path))))
+        fail("INVALID_INPUT", "Watch fields require a timed check and one to eight exact response paths");
+      artifactRefs.forEach(ref => text(ref, "artifact reference", 2048));
       const candidate = { id: randomUUID(), revision: 1, createdAt: now, updatedAt: now,
         receipt: randomUUID(), pursuitId: p.id, pursuitRevision: p.revision, visibilityRevision: tx.meta().visibilityRevision,
         actor: p.currentActor!.actor, runRef: p.currentActor!.runRef, actionKey: input.actionKey,
-        evidenceRefs: unique(input.evidenceRefs), summary: input.summary, artifactRefs: unique(input.artifactRefs), originalReceiptRef: input.originalReceiptRef,
+        evidenceRefs: unique(input.evidenceRefs), summary: redactSensitiveText(input.summary, 8192),
+        artifactRefs: unique(input.nextCheckAt ? [...artifactRefs, originalReceiptRef] : artifactRefs), originalReceiptRef,
+        ...(input.uncertainty ? { uncertainty: redactSensitiveText(input.uncertainty, 2048) } : {}),
+        ...(input.nextStage ? {nextStage:input.nextStage} : {}),
         desiredStatus: input.desiredStatus, ...(input.waitFor ? { waitFor: input.waitFor } : {}), state: "pending" as const,
-        ...(input.nextStep ? { nextStep: input.nextStep } : {}), ...(input.waitReason ? { waitReason: input.waitReason } : {}) };
+        ...(input.nextStep ? { nextStep: input.nextStep } : {}), ...(input.waitReason ? { waitReason: input.waitReason } : {}),
+        ...(input.wakeOnResultOf ? { wakeOnResultOf: input.wakeOnResultOf } : {}),
+        ...(input.nextCheckAt ? { nextCheckAt: new Date(input.nextCheckAt).toISOString() } : {}),
+        ...(input.watchFields ? { watchFields: unique(input.watchFields) } : {}),
+        ...(input.wakeOnCapability ? { wakeOnCapability: input.wakeOnCapability } : {}) };
       tx.put("candidate", candidate); return candidate;
     });
   }
@@ -303,13 +460,20 @@ export class CoreMindService {
       const v = input.verified;
       if (c.receipt !== v.candidateReceipt || c.runRef !== v.runRef || c.originalReceiptRef !== v.originalReceiptRef || !c.artifactRefs.every(ref => v.artifactRefs.includes(ref)) || !v.method.trim()) fail("FORBIDDEN", "Persisted candidate result and original receipt verification do not match");
       if (c.state !== "pending") fail("CONFLICT", "Candidate already reconciled");
-      const stale = this.progressStale(tx, p, c, input.expectedRevision);
+      const stale = this.progressStale(p, c, input.expectedRevision);
       if (stale) { c.state = "stale"; c.revision++; c.updatedAt = now; tx.put("candidate", c); return { applied: false, reason: "stale" as const, pursuit: p }; }
-      this.active(tx); this.refs(tx, c.evidenceRefs, access);
+      this.active(tx); this.refs(tx, unique([...p.evidenceRefs, ...c.evidenceRefs]), access);
+      if (c.nextCheckAt && !c.artifactRefs.some(ref => ref.startsWith("mind-application:") && v.artifactRefs.includes(ref)))
+        fail("CONFLICT", "Timed external check requires a verified application read artifact");
       if (c.desiredStatus === "done" && (!v.criteriaSatisfied || !v.executionTerminal)) fail("CONFLICT", "Finished run alone does not establish completion; criteria and terminal execution must be verified");
       p.revision++; p.updatedAt = now; p.status = c.desiredStatus; p.artifactRefs = unique([...p.artifactRefs, ...c.artifactRefs]);
-      p.nextStep = c.nextStep; p.waitReason = c.waitReason; p.waitFor = c.waitFor;
-      p.verification = { at: now, method: v.method, originalReceiptRef: v.originalReceiptRef, runRef: v.runRef };
+      p.nextStage = c.nextStage; p.nextStep = c.nextStep; p.waitReason = c.waitReason; p.waitFor = c.waitFor; p.wakeOnResultOf = c.wakeOnResultOf;
+      p.resultWaitSince = c.wakeOnResultOf ? v.resultWaitSince ?? c.createdAt : undefined;
+      if (c.wakeOnCapability && v.capabilityBaseline === undefined) fail('CONFLICT', 'Capability wait requires a runtime directory baseline');
+      p.capabilityWait = c.wakeOnCapability ? {target:c.wakeOnCapability,baseline:v.capabilityBaseline ?? null} : undefined;
+      p.nextCheckAt = c.nextCheckAt; p.watchFields = c.watchFields;
+      p.verification = { at: now, method: v.method, originalReceiptRef: v.originalReceiptRef, runRef: v.runRef,
+        ...(c.desiredStatus === "done" && v.foregroundAnswered ? { foregroundAnswered: true } : {}) };
       // Terminal execution is not proof that unresolved effects are reconciled. release() owns that decision.
       c.state = "applied"; c.revision++; c.updatedAt = now; tx.put("candidate", c); tx.put("pursuit", p);
       return { applied: true, pursuit: p };
@@ -320,25 +484,26 @@ export class CoreMindService {
     return this.mutate("rejectProgress",input,access,(tx,now)=>{
       const c=get(tx,"candidate",input.candidateId),p=get(tx,"pursuit",c.pursuitId);authorized(access,p.scope);
       if(c.state!=="pending")fail("CONFLICT","Candidate already reconciled");
-      const stale=this.progressStale(tx,p,c,input.expectedRevision);
+      const stale=this.progressStale(p,c,input.expectedRevision);
       c.state=stale?"stale":"rejected";c.revision++;c.updatedAt=now;tx.put("candidate",c);
-      if(!stale){p.status="waiting";p.waitFor="verification";p.waitReason=input.reason;p.revision++;p.updatedAt=now;tx.put("pursuit",p);}
+      if(!stale && !(p.status==='waiting' && p.waitFor==='permission')){p.status="waiting";p.waitFor="verification";p.waitReason=input.reason;p.revision++;p.updatedAt=now;tx.put("pursuit",p);}
       return {applied:false,reason:stale?"stale":"not-verified",pursuit:p};
     });
   }
-  private progressStale(tx: CoreTransaction, p: Pursuit, c: CoreRecords["candidate"], expectedRevision: number): boolean {
-    return p.revision !== expectedRevision || p.revision !== c.pursuitRevision || tx.meta().visibilityRevision !== c.visibilityRevision || p.paused || p.currentActor?.runRef !== c.runRef || p.currentActor.actor !== c.actor || p.currentActor.stopRequested;
+  private progressStale(p: Pursuit, c: CoreRecords["candidate"], expectedRevision: number): boolean {
+    return p.revision !== expectedRevision || p.revision !== c.pursuitRevision || p.paused || p.currentActor?.runRef !== c.runRef || p.currentActor.actor !== c.actor || p.currentActor.stopRequested;
   }
   control(input: ControlInput, access: CoreAccess) {
     return this.mutate("control", input, access, (tx, now) => {
-      const item = get(tx, input.kind, input.id); authorized(access, item.scope); version(item.revision, input.expectedRevision);
+      let item = get(tx, input.kind, input.id); authorized(access, item.scope); version(item.revision, input.expectedRevision);
       const scope = input.scope ?? item.scope; authorized(access, scope);
       if (input.scope && !scopeCovers(item.scope, input.scope)) fail("FORBIDDEN", "Correction cannot broaden its original scope; establish a separate understanding with broader evidence");
       const evidenceRefs = this.userRefs(tx, input.evidenceRefs ?? [], access, { scope, actionKey: input.actionKey, content: input.value ?? input.operation, now });
-      if (input.operation === "correct") this.correctItem(item, input, scope, evidenceRefs);
-      else if (input.kind === "pursuit") this.controlPursuit(item as Pursuit, input.operation);
+      if (input.operation === "correct") {
+        this.correctItem(item, input, scope, evidenceRefs);
+        if (input.kind === "pursuit" && (item as Pursuit).currentActor) (item as Pursuit).currentActor!.stopRequested = true;
+      } else if (input.kind === "pursuit") item = transitionPursuit(item as Pursuit, input.operation);
       else fail("INVALID_INPUT", "Understanding supports correction only; use forget to remove it");
-      if (input.kind === "pursuit" && (item as Pursuit).currentActor) (item as Pursuit).currentActor!.stopRequested = true;
       item.revision++; item.updatedAt = now; item.visibilityRevision = tx.meta().visibilityRevision;
       if (input.kind === "understanding") {
         tx.put("understanding", item as Understanding); tx.invalidateUnderstanding(item.id, now);
@@ -353,23 +518,16 @@ export class CoreMindService {
       if (u.status === "retracted") fail("CONFLICT", "Cannot correct a forgotten understanding");
       u.value = input.value; u.explicitness = "explicit"; u.supportingRefs = evidenceRefs; u.opposingRefs = []; u.status = "active";
     } else {
-      const p = item as Pursuit; p.goal = input.value; p.evidenceRefs = unique([...p.evidenceRefs, ...evidenceRefs]);
+      const p = item as Pursuit;
+      if (p.followUp) p.followUp = { phase: 'closed' };
+      p.goal = input.value; p.evidenceRefs = unique([...p.evidenceRefs, ...evidenceRefs]);
       if (input.completionCriteria) {
         if (!input.completionCriteria.length) fail("INVALID_INPUT", "Completion criteria cannot be empty");
         input.completionCriteria.forEach(v => text(v, "completion criterion")); p.completionCriteria = input.completionCriteria;
       }
-      delete p.waitFor; p.status = "waiting"; p.waitReason = "corrected; previous execution requires reconciliation"; delete p.verification;
-    }
-  }
-  private controlPursuit(p: Pursuit, operation: unknown): void {
-    switch (operation) {
-      case "pause": p.paused = true; p.waitReason = p.currentActor ? "stop requested; execution unconfirmed" : "paused by user"; break;
-      case "resume":
-        if (p.status === "ended") fail("CONFLICT", "Ended work needs a new pursuit");
-        if (p.currentActor) fail("CONFLICT", "Previous execution must be reconciled before resume");
-        delete p.waitFor; p.paused = false; p.status = "waiting"; p.waitReason = "ready to continue"; delete p.suppression; break;
-      case "end": p.status = "ended"; p.paused = true; break;
-      default: fail("INVALID_INPUT", "Unknown control operation");
+      delete p.waitFor; delete p.wakeOnResultOf; delete p.resultWaitSince; delete p.nextCheckAt; delete p.watchFields; delete p.capabilityWait; delete p.nextStep; delete p.nextStage;
+      p.status = "waiting"; p.waitReason = "corrected; previous execution requires reconciliation";
+      delete p.verification; delete p.resultAssertions;
     }
   }
   feedback(input: FeedbackInput, access: CoreAccess) {
@@ -395,7 +553,9 @@ export class CoreMindService {
       if (canonical(target.scope) !== canonical(input.scope)) return;
       target.suppression = { until: item.suppressedUntil, reason: input.value === "reject" ? "rejected" : "repeated-not-useful", feedbackId: item.id };
       if (input.targetKind === "pursuit") {
-        const p = target as Pursuit; p.paused = true; p.waitReason = "suppressed by explicit user feedback";
+        const p = target as Pursuit;
+        if (p.followUp) p.followUp = { phase: 'closed' };
+        p.paused = true; p.waitReason = "suppressed by explicit user feedback";
         if (p.currentActor) p.currentActor.stopRequested = true;
       } else { (target as Understanding).status = "needs-review"; tx.invalidateUnderstanding(target.id, now); }
       target.revision++; target.updatedAt = now; tx.put(input.targetKind, target);
@@ -436,6 +596,12 @@ export class CoreMindService {
   private validateObjectForgetTarget(target: { kind: unknown }): asserts target is Extract<ForgetInput['target'], {kind:'object'}> {
     if (target.kind !== "object") fail("INVALID_INPUT", "Unknown forget target");
   }
+  checkAction(input: GuardActionInput, access: CoreAccess) {
+    this.store.inspect(tx => {
+      this.checkVisibility(tx, input, access);
+      this.owned(tx, input, access);
+    });
+  }
   guardAction(input: GuardActionInput, access: CoreAccess) {
     return this.mutate("guardAction", input, access, (tx, now) => {
       const p = this.owned(tx, input, access); text(input.target, "fixed effect target", 1024);
@@ -446,7 +612,7 @@ export class CoreMindService {
       if (tx.get("action", action.id)) fail("CONFLICT", "Effect key belongs to another request");
       tx.put("action", action); return action;
     }, tx => {
-      version(tx.meta().visibilityRevision, input.expectedVisibilityRevision);
+      this.checkVisibility(tx, input, access);
       this.owned(tx, input, access);
     });
   }
@@ -462,13 +628,16 @@ export class CoreMindService {
   }
   context(input: ContextInput, access: CoreAccess): ContextResult {
     authorized(access, input.scope);
+    const sourceId = access.role === 'application' ? /^module:([^:]+):/.exec(access.subject)?.[1] : undefined;
     return this.store.inspect(tx => {
       const limit = this.limit(input.limit), maxBytes = input.maxBytes ?? 16384;
       if (!Number.isSafeInteger(maxBytes) || maxBytes < 512 || maxBytes > 32768) fail("INVALID_INPUT", "Context maxBytes must be 512..32768");
       const query = input.query ?? "";
       if (typeof query !== "string" || Buffer.byteLength(query) > 8192) fail("INVALID_INPUT", "Context query must be at most 8192 bytes");
       const applies = (item: { scope: Scope }) => readable(access, item.scope) && scopeCovers(item.scope, input.scope);
-      return tx.collectContext({ limit, maxBytes, query, applies, readable: scope => readable(access, scope) });
+      return tx.collectContext({ limit, maxBytes, query, applies, readable: scope => readable(access, scope),
+        evidenceFilter: input.includeEvidence ? e => access.role !== 'application' ||
+          (!!input.scope.sessionId && e.sourceKind === 'chat' && e.sourceIdentity === sourceId && e.origin.rootId === input.scope.sessionId) : undefined });
     });
   }
   /** Read-only projection for the actual source application; no new messages or model work. */
@@ -481,13 +650,13 @@ export class CoreMindService {
       const checkpoint = tx.get("checkpoint", sourceIdentity);
       // A local checkpoint can still be complete while Chat has already withdrawn and reauthorized.
       if (!checkpoint?.coverage.complete || checkpoint.epoch !== source.epoch || checkpoint.scopeRevision !== source.scopeRevision) return { items: [] };
-      const pursuits = tx.visiblePursuits({ limit: 8,
+      const pursuits = tx.visiblePursuits({ limit: 8, includeEndedFollowUps: true,
         readable: scope => readable(access, scope),
         applies: item => readable(access, item.scope) && "evidenceRefs" in item && (item as Pursuit).evidenceRefs.some(id => {
           const evidence = tx.get("evidence", id);
           return evidence?.sourceIdentity === sourceIdentity && evidence.origin.rootId === conversationId;
         }) });
-      const items = pursuits.map(p => ({ id: p.id, revision: p.revision, status: p.paused ? "paused" : p.status,
+      const items = pursuits.map(p => ({ id: p.id, revision: p.revision, status: p.followUp?.phase === "waiting" ? "waiting" : p.status === "ended" ? "ended" : p.paused ? "paused" : p.status,
         goal: p.goal.slice(0, 300), waitFor:p.waitFor, waitReason: p.waitReason?.slice(0, 500), nextStep: p.nextStep?.slice(0, 500),
         artifactRefs: p.artifactRefs.slice(0, 3), updatedAt: p.updatedAt }));
       // Bound only projected status, not the source text needed for visibility checks.
@@ -510,6 +679,20 @@ export class CoreMindService {
   detail<K extends "evidence" | "understanding" | "pursuit">(input: { kind: K; id: string }, access: CoreAccess): CoreRecords[K] {
     authorized(access);
     return this.store.inspect(tx => { const item = get(tx, input.kind, input.id); authorized(access, item.scope); return item; });
+  }
+  detailWithEvidence(input: { kind: "evidence" | "understanding" | "pursuit"; id: string }, access: CoreAccess) {
+    authorized(access);
+    return this.store.inspect(tx => {
+      const item = get(tx, input.kind, input.id);
+      authorized(access, item.scope);
+      const refs = "evidenceRefs" in item ? item.evidenceRefs : "supportingRefs" in item ? [...item.supportingRefs, ...item.opposingRefs] : [];
+      const evidence = refs.map(id => {
+        const entry = get(tx, "evidence", id);
+        authorized(access, entry.scope);
+        return entry;
+      }).filter(entry => !entry.retractedAt);
+      return { item, evidence };
+    });
   }
   settings(input: (Mutation & { expectedRevision: number; patch: Partial<Omit<CoreSettings, "revision" | "restoreBlocked">> }) | undefined, access: CoreAccess) {
     privileged(access, "owner");

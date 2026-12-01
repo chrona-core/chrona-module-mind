@@ -1,21 +1,22 @@
-import { moduleManifestSchema } from "@chrona/contracts/steward";
+import { moduleManifestSchema } from "../Chrona/packages/contracts/src/steward/index";
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { selectMindTools, type Capability } from './core-capabilities';
 
-const authorTools = ['prepare', 'source', 'export', 'import', 'validate', 'read', 'write', 'list', 'stage', 'receipt', 'submit'];
+const authorTools = ['template', 'prepare', 'source', 'export', 'import', 'validate', 'read', 'write', 'list', 'stage', 'receipt', 'submit'];
 const capabilities: Capability[] = authorTools.map(name => ({
   target: { moduleId: 'author-id', tool: name }, module: 'author', name,
   description: name, available: true,
 }));
 
 test('a pursuit can complete the advertised Author material workflow and read its persisted artifacts', () => {
-  const selected = selectMindTools(capabilities, 'mind-id', 'pursuit');
+  expect(selectMindTools(capabilities, 'mind-id', 'pursuit')).not.toContain('modules.admit');
+  const selected = selectMindTools(capabilities, 'mind-id', 'development');
   for (const tool of authorTools.filter(tool => tool !== 'submit')) {
     expect(selected).toContainEqual({ moduleId: 'author-id', tool });
   }
   expect(selected).toContainEqual({ moduleId: 'mind-id', tool: 'artifact' });
-  expect(selected).toContain('modules.admit');
+  expect(selected).not.toContain('modules.admit');
   expect(selected).not.toContainEqual({ moduleId: 'author-id', tool: 'submit' });
   const manifest = JSON.parse(readFileSync(new URL('./module.json', import.meta.url), 'utf8'));
   for (const tool of authorTools) expect(manifest.uses).toContain(`author.${tool}`);

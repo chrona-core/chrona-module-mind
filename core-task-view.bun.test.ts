@@ -88,7 +88,7 @@ test('opportunity runs expose Author work and actual delivery state without comp
  const store=new CoreMindStore(dir),service=new CoreMindService(store),actions=new CoreActions(dir,service),journal=new CoreExecutionJournal(dir);
  const author={moduleId:'author-id',hash:'a'.repeat(40)},principal={moduleId:'mind-id',hash:'b'.repeat(40)};
  let now='2099-01-01T10:00:00.000Z';
- const receipt={receiptId:'receipt',admissionId:'admission',requestKey:'request',submitter:author,state:'pending_approval',approvalId:'approval',members:[{name:'calendar',moduleId:'calendar-id',hash:'c'.repeat(40),versionId:'version',expectedActiveHash:null,materialDigest:'d'.repeat(64),status:'pending_review',selected:false}]};
+ const receipt={receiptId:'receipt',admissionId:'admission',requestKey:'request',submitter:author,state:'pending_approval',approvalId:'approval',member:{name:'calendar',moduleId:'calendar-id',hash:'c'.repeat(40),versionId:'version',expectedActiveHash:null,materialDigest:'d'.repeat(64),status:'pending_review',selected:false}};
  const call:CoreCall=async target=>{
   if(target==='modules.list')return {items:[{id:author.moduleId,name:'author',status:'active',activeHash:author.hash}],nextCursor:null};
   if(typeof target==='object'&&target.tool==='submit')return receipt;
@@ -120,7 +120,7 @@ test('opportunity runs expose Author work and actual delivery state without comp
   expect(detail.details.deliveries[0]).toMatchObject({status:'submitted',observation:'pending approval',needsDecision:true});
   expect(detail.operations.at(-1)).toMatchObject({status:'submitted',observation:'pending approval',at:now,needsDecision:true});
   expect(detail.lastActivity).toBe(now);expect(detail.status).not.toBe('done');
-  receipt.state='submitted';receipt.members[0]!.status='testing';now='2099-01-01T12:00:00.000Z';
+  receipt.state='submitted';receipt.member.status='testing';now='2099-01-01T12:00:00.000Z';
   await delivery.reconcile(prepared.id,owner);
   expect((view().view({id:p.id},owner) as any).details.deliveries[0]).toMatchObject({observation:'pending checks',needsDecision:false,updatedAt:now});
   // Unmapped facts and bookkeeping calls still count as real activity.

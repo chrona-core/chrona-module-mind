@@ -34,7 +34,7 @@ test('real forget completes while Agent read is pending and late payload cannot 
   throw Error(`Unexpected ${target}`);
  }, () => ({ moduleId: 'mind', hash: 'h' }), actions);
  try {
-  let e = runtime.journal.prepare(input, now);
+  let e = runtime.journal.prepare({ ...input, principal: { moduleId: 'mind', hash: 'h' } }, now);
   e = runtime.journal.save({ ...e, ...run, status: 'running' });
   const pending = runtime.executor.reconcile(now); await started.promise;
   const forgotten = service.forget({ actionKey: 'forget', expectedVisibilityRevision: 0,

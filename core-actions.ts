@@ -3,25 +3,27 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CoreMindService } from './core-service';
+import type { CoreCall } from './core-execution';
 import { CoreError, type CoreAccess, type GuardActionInput } from './core-types';
 import type { CoreApplication, ApplicationInvokeInput, ApplicationReceipt } from './core-application';
 import { canonical, coreDigest } from './core-store';
 import { projectApplicationOverview } from './core-application-projection';
+import { recordObservationContradiction } from './application-observations';
 /** Lazy because the authoritative self module ID is available only after identity verification. */
-export type ApplicationActionAdapter = Pick<CoreApplication, 'invoke' | 'readReceipt' | 'cleanupWithdrawn'>;
+export type ApplicationActionAdapter = Pick<CoreApplication, 'invoke' | 'readReceipt' | 'cleanupWithdrawn'> & Partial<Pick<CoreApplication, 'compareRead' | 'reconcileWrites' | 'writeRefs' | 'approvedReadRefs'>>;
 const digest=(s:string)=>createHash('sha256').update(s).digest('hex');
 /** Full artifact views share the original receipt and its authorization, never a second stored body. */
 export const applicationReceiptRef=(ref:string)=>ref.startsWith('mind-application:')&&ref.endsWith(':full')?ref.slice(0,-5):ref;
 const applicationTitle=(receipt:ApplicationReceipt,title?:string)=>
- `Application read ${title??receipt.applicationName??coreDigest([receipt.moduleId,receipt.tool]).slice(0,16)}`;
+ `Application ${receipt.effect} ${title??receipt.applicationName??coreDigest([receipt.moduleId,receipt.tool]).slice(0,16)}`;
 export type DocumentArtifact={ref:string;digest:string;title:string;body:string;format:'markdown'|'text';pursuitId:string;visibilityRevision:number;createdAt:string};
-/** Concrete documents and reviewed persisted application reads, guarded by the live core. */
+/** Concrete documents and reviewed persisted application receipts, guarded by the live core. */
 export class CoreActions {
  readonly db:Database;
  private lastApplicationCleanup:ReturnType<ApplicationActionAdapter['cleanupWithdrawn']>|undefined;
  get applicationCleanup(){return this.lastApplicationCleanup?{...this.lastApplicationCleanup}:undefined;}
  constructor(directory:string,private readonly service:CoreMindService,private readonly application?:()=>ApplicationActionAdapter){
-  mkdirSync(directory,{recursive:true,mode:0o700});const path=join(directory,'mind-artifacts.sqlite');this.db=new Database(path,{create:true});chmodSync(path,0o600);
+  mkdirSync(directory,{recursive:true,mode:0o700});const path=join(directory,'mind.sqlite');this.db=new Database(path,{create:true});chmodSync(path,0o600);
   this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS documents(ref TEXT PRIMARY KEY, action_key TEXT UNIQUE NOT NULL, input_digest TEXT NOT NULL, json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS application_reads(ref TEXT PRIMARY KEY, pursuit_id TEXT NOT NULL, goal_digest TEXT);');
   if(!(this.db.query('PRAGMA table_info(application_reads)').all() as {name:string}[]).some(c=>c.name==='goal_digest'))this.db.exec('ALTER TABLE application_reads ADD COLUMN goal_digest TEXT;');
  }
@@ -37,40 +39,64 @@ export class CoreActions {
    const document:DocumentArtifact={ref:`mind-document:${digest(input.actionKey)}`,digest:digest(d.body),title:d.title,body:d.body,format:d.format??'markdown',pursuitId:input.pursuitId,visibilityRevision:input.expectedVisibilityRevision,createdAt:new Date().toISOString()};
    this.db.query('INSERT INTO documents(ref,action_key,input_digest,json) VALUES(?,?,?,?)').run(document.ref,input.actionKey,signature,JSON.stringify(document));return document;
   }).immediate();
-  this.service.recordAction({actionKey:`${input.actionKey}:outcome`,expectedVisibilityRevision:input.expectedVisibilityRevision,effectActionKey:input.actionKey,outcome:'succeeded',originalReceiptRef:document.ref},{subject:'mind:document-adapter',role:'runtime',scopes:[{}]});
+  this.service.recordAction({actionKey:`${input.actionKey}:outcome`,expectedVisibilityRevision:this.service.store.read().visibilityRevision,effectActionKey:input.actionKey,outcome:'succeeded',originalReceiptRef:document.ref},{subject:'mind:document-adapter',role:'runtime',scopes:[{}]});
   return document;
  }
- private applicationAdapter(){if(!this.application)throw new CoreError('INVALID_INPUT','Application reads are unavailable');return this.application();}
+ private applicationAdapter(){if(!this.application)throw new CoreError('INVALID_INPUT','Application actions are unavailable');return this.application();}
  private applicationArtifact(receipt:ApplicationReceipt,full=false):DocumentArtifact{
-  if(receipt.status!=='succeeded'||receipt.responseBody===undefined||!receipt.responseDigest)throw new CoreError('CONFLICT','Application read has no confirmed successful response');
+  if(!(receipt.status==='succeeded'||receipt.effect==='write'&&receipt.status==='failed')||receipt.responseBody===undefined||!receipt.responseDigest)throw new CoreError('CONFLICT','Application effect has no confirmed successful receipt');
   if(coreDigest(receipt.responseBody)!==receipt.responseDigest)throw Error('Application response digest mismatch');
   // Projection is recomputed from the original receipt; no second response body or cache is stored.
   const projection=receipt.focus?projectApplicationOverview(receipt.responseBody,receipt.focus):undefined;
   const projected=full?undefined:projection;
   const content=projected?{response:projected.response,projection:projected.projection}:{response:receipt.responseBody};
-  const body=canonical({kind:'application-read',receiptRef:receipt.ref,adapterId:receipt.adapterId,moduleId:receipt.moduleId,activeHash:receipt.activeHash,
+  const body=canonical({kind:receipt.effect==='write'?'application-write':'application-read',receiptRef:receipt.ref,adapterId:receipt.adapterId,moduleId:receipt.moduleId,activeHash:receipt.activeHash,
    tool:receipt.tool,argsDigest:receipt.argsDigest,responseDigest:receipt.responseDigest,...content,
    pursuitId:receipt.pursuitId,pursuitRevision:receipt.pursuitRevision,visibilityRevision:receipt.visibilityRevision,
    actor:receipt.actor,runRef:receipt.runRef});
   return {ref:full&&projection?`${receipt.ref}:full`:receipt.ref,digest:digest(body),title:applicationTitle(receipt,projected?.title),body,format:'text',
    pursuitId:receipt.pursuitId,visibilityRevision:receipt.visibilityRevision,createdAt:receipt.completedAt??receipt.createdAt};
  }
- async applicationRead(input:ApplicationInvokeInput,access:CoreAccess):Promise<DocumentArtifact|ApplicationReceipt>{
+ async applicationRead(input:ApplicationInvokeInput,access:CoreAccess,deadlineAt?:string,checkExecution?:()=>void):Promise<DocumentArtifact|ApplicationReceipt>{
   // Ignore all model-provided bodies, outcomes and identities, including extra fields in tool JSON.
+  const pursuit=this.service.detail({kind:'pursuit',id:input.pursuitId},access);
   const receipt=await this.applicationAdapter().invoke({actionKey:input.actionKey,pursuitId:input.pursuitId,expectedRevision:input.expectedRevision,
-   expectedVisibilityRevision:input.expectedVisibilityRevision,adapterId:input.adapterId,params:input.params,...(input.focus?{focus:input.focus}:{})},access);
-  if(receipt.status!=='succeeded')return receipt;
-  const artifact=this.read(receipt.ref,access);
-  const pursuit=this.service.detail({kind:'pursuit',id:artifact.pursuitId},access);
-  this.db.query('INSERT OR IGNORE INTO application_reads(ref,pursuit_id,goal_digest) VALUES(?,?,?)').run(artifact.ref,artifact.pursuitId,coreDigest({goal:pursuit.goal,criteria:pursuit.completionCriteria,scope:pursuit.scope}));
-  return artifact;
+   expectedVisibilityRevision:input.expectedVisibilityRevision,adapterId:input.adapterId,applicationTarget:input.applicationTarget,params:input.params,effect:input.effect,...(input.focus?{focus:input.focus}:{}),...(input.fromReceipt!==undefined?{fromReceipt:input.fromReceipt}:{})},access,deadlineAt,checkExecution);
+  if (receipt.status === 'succeeded' && receipt.effect === 'read' && receipt.applicationName === 'qq' && receipt.tool === 'request-status') {
+   try {
+    recordObservationContradiction(this.service.store, this.service, { module: 'qq', moduleId: receipt.moduleId, hash: receipt.activeHash }, receipt.responseBody);
+   } catch (error) {
+    console.error(JSON.stringify({ component: 'mind', event: 'observation_contradiction_failed', reason: error instanceof CoreError ? error.code : 'failed' }));
+   }
+  }
+  if(receipt.status==='succeeded'||receipt.effect==='write')
+   this.db.query('INSERT OR IGNORE INTO application_reads(ref,pursuit_id,goal_digest) VALUES(?,?,?)').run(receipt.ref,receipt.pursuitId,coreDigest({goal:pursuit.goal,criteria:pursuit.completionCriteria,scope:pursuit.scope}));
+  return receipt.status==='succeeded'?this.read(receipt.ref,access):receipt;
+ }
+ async reconcileApplicationWrites(runRef:string){
+  return (this.application ? await this.applicationAdapter().reconcileWrites?.(runRef) : undefined) ?? {settled:true,observed:false};
+ }
+ tokenVerificationReceipt(ref:string,pursuitId:string,access:CoreAccess){
+  if(!this.application || !this.db.query('SELECT 1 FROM application_reads WHERE ref=? AND pursuit_id=?').get(ref,pursuitId))return;
+  const receipt=this.applicationAdapter().readReceipt(ref,access);
+  if(receipt.effect!=='read'||receipt.status!=='succeeded'||receipt.focus||receipt.applicationName!=='token-usage'||
+   receipt.tool!=='verification-status'||receipt.adapterId!==`builtin:token-usage.verification-status:${coreDigest([receipt.moduleId,receipt.activeHash])}`||
+   receipt.argsDigest!==coreDigest({}))return;
+  this.readApplication(ref,access,false);
+  return receipt;
+ }
+ async compareApplicationRead(ref:string,pursuitId:string,fields:string[],access:CoreAccess,call:CoreCall,current:()=>boolean){
+  const receiptRef=applicationReceiptRef(ref);
+  if(this.readApplication(receiptRef,access,false).pursuitId!==pursuitId)throw Error('Observation belongs to another pursuit');
+  return this.applicationAdapter().compareRead?.(receiptRef,pursuitId,fields,access,call,current);
  }
  private readApplication(ref:string,access:CoreAccess,full:boolean){
   const receiptRef=applicationReceiptRef(ref),receipt=this.applicationAdapter().readReceipt(receiptRef,access);
   const pursuit=this.service.detail({kind:'pursuit',id:receipt.pursuitId},access);
   const original=this.db.query('SELECT goal_digest FROM application_reads WHERE ref=?').get(receiptRef) as {goal_digest:string|null}|null;
-  const sameGoal=original?.goal_digest?
-   original.goal_digest===coreDigest({goal:pursuit.goal,criteria:pursuit.completionCriteria,scope:pursuit.scope}):pursuit.revision===receipt.pursuitRevision;
+  const goalDigest=original?.goal_digest??receipt.goalDigest;
+  const sameGoal=goalDigest?
+   goalDigest===coreDigest({goal:pursuit.goal,criteria:pursuit.completionCriteria,scope:pursuit.scope}):pursuit.revision===receipt.pursuitRevision;
   if(!sameGoal||!pursuit.goal)throw new CoreError('CONFLICT','Application read belongs to a different pursuit goal revision');
   return this.applicationArtifact(receipt,full||ref!==receiptRef);
  }
@@ -83,11 +109,14 @@ export class CoreActions {
   const pursuit=this.service.detail({kind:'pursuit',id:pursuitId},reader);
   if(!pursuit.goal)return [];
   const documents=(this.db.query('SELECT json FROM documents').all() as {json:string}[]).map(r=>JSON.parse(r.json) as DocumentArtifact).filter(d=>d.pursuitId===pursuitId);
-  const applications=(this.db.query('SELECT ref FROM application_reads WHERE pursuit_id=?').all(pursuitId) as {ref:string}[]).flatMap(r=>{
+  const reads=this.db.query('SELECT ref FROM application_reads WHERE pursuit_id=?').all(pursuitId) as {ref:string}[];
+  const adapter=this.application?this.applicationAdapter():undefined;
+  const refs=new Set([...reads.map(r=>r.ref),...(adapter?.writeRefs?.(pursuitId)??[]),...(adapter?.approvedReadRefs?.(pursuitId)??[])]);
+  const applications=[...refs].flatMap(ref=>{
    try{
-    const compact=this.read(r.ref,reader),full=this.read(r.ref,reader,{full:true});
+    const compact=this.read(ref,reader),full=this.read(ref,reader,{full:true});
     return compact.digest===full.digest?[compact]:[compact,full];
-   }catch(error){console.error(JSON.stringify({component:'mind',event:'application_artifact_unavailable',ref:r.ref,error:error instanceof Error?error.message:String(error)}));return [];}// Withdrawn/changed-goal receipts are not current visible artifacts.
+   }catch(error){console.error(JSON.stringify({component:'mind',event:'application_artifact_unavailable',ref,error:error instanceof Error?error.message:String(error)}));return [];}// Withdrawn/changed-goal receipts are not current visible artifacts.
   });
   return [...documents,...applications].map(({body:_body,...d})=>d);
  }

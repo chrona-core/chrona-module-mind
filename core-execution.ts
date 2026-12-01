@@ -6,14 +6,14 @@ import { randomUUID } from 'node:crypto';
 export function mainModelSelection(settings:{mainProviderId?:string;
  mainModel?:string}) { return {providerId:settings.mainProviderId,model:settings.mainModel}; }
 
-export type Target = string | { moduleId: string; tool: string };
-export type CoreCall = (target: Target, args: Record<string, unknown>, options?: { key?: string;
+export type Target = string | { moduleId: string; tool: string; direct?: boolean };
+export type CoreCall = (target: Target, args: Record<string, unknown>, options?: { key?: string; timeoutMs?: number;
   expectedTarget?: { moduleId: string; hash?: string } }) => Promise<unknown>;
 export type ToolFact = { runId: string; callId: string; target: Target; moduleId: string; hash: string;
  status: string; outputState: string; at?: string; output?: unknown };
 export type Execution = {
- id: string; purpose: 'understand'|'organize'|'pursuit'|'opportunity'; subject: string; basis?: string; evidenceRefs?: string[]; revision: number; visibilityRevision: number;
- principal?: {moduleId:string;hash:string}; key: string; args: Record<string, unknown>; tools: Target[]; createdAt: string; activityStartedAt: string|null;
+ id: string; purpose: 'understand'|'organize'|'pursuit'|'opportunity'; subject: string; basis?: string; evidenceRefs?: string[]; contextRefs?: { evidence: string[]; understandings: string[]; pursuits: string[]; feedback: string[] }; revision: number; visibilityRevision: number;
+ resultMode?: 'context'|'external'; capabilityBaselines?: Record<string,string>; principal?: {moduleId:string;hash:string}; versionRecovery?: 'stopped'|'unadmitted'; key: string; args: Record<string, unknown>; tools: Target[]; createdAt: string; activityStartedAt: string|null;
  contextId: string|null; runId: string|null; cursor: string|null; status: 'prepared'|'running'|'waiting'|'unknown'|'settling'|'finished'|'failed';
  ended: boolean; active: boolean; terminalStatus?: string; stopRequested: boolean; stopConfirmed: boolean; stopKey: string;
  error: string|null; interactions: unknown[]; facts: ToolFact[]; summary: string; settled: boolean;
@@ -24,6 +24,7 @@ export type ExecutionHooks = {
  /** Actual persisted tool results; never model text. Must be idempotent by execution/callId. */
  settle: (execution: Execution) => Promise<void>;
  admitted?: (execution: Execution) => Promise<void>;
+ identity?: () => Execution['principal'];
 };
 /** Persisted agent.read terminal evidence; kernel exposes uncertain stops as active/unknown. */
 export function hasTerminalObservation(e:Execution){return !!e.runId&&e.ended&&!e.active&&!e.cursor&&['finished','failed','cancelled'].includes(e.terminalStatus??'');}
@@ -37,16 +38,18 @@ function runView(raw: unknown) {
 /** This journal stores command identities and observations; all execution remains in kernel's unique queue. */
 export class CoreExecutionJournal {
  readonly db: Database;
- constructor(directory: string, private readonly modelSelection?: () => {providerId?: string; model?: string}) {
-  mkdirSync(directory, {recursive:true,mode:0o700}); const path=join(directory,'mind-execution.sqlite');
+ private readonly table: string;
+ constructor(directory: string, private readonly modelSelection?: () => {providerId?: string; model?: string}, scope: 'main'|'admission'|'verification' = 'main') {
+  this.table = scope === 'main' ? 'executions' : `${scope}_executions`;
+  mkdirSync(directory, {recursive:true,mode:0o700}); const path=join(directory,'mind.sqlite');
   this.db=new Database(path,{create:true}); chmodSync(path,0o600);
-  this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS executions(id TEXT PRIMARY KEY, created_at TEXT NOT NULL, json TEXT NOT NULL);');
+  this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS ${this.table}(id TEXT PRIMARY KEY, created_at TEXT NOT NULL, json TEXT NOT NULL);`);
  }
- all():Execution[] { return (this.db.query('SELECT json FROM executions ORDER BY created_at,id').all() as {json:string}[]).map(r=>JSON.parse(r.json) as Execution); }
- save(e:Execution) { this.db.query('INSERT INTO executions(id,created_at,json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(e.id,e.createdAt,JSON.stringify(e)); return structuredClone(e); }
- get(id:string):Execution { const row=this.db.query('SELECT json FROM executions WHERE id=?').get(id) as {json:string}|null; if(!row)throw Error('Execution not found'); return JSON.parse(row.json) as Execution; }
+ all():Execution[] { return (this.db.query(`SELECT json FROM ${this.table} ORDER BY created_at,id`).all() as {json:string}[]).map(r=>JSON.parse(r.json) as Execution); }
+ save(e:Execution) { this.db.query(`INSERT INTO ${this.table}(id,created_at,json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json`).run(e.id,e.createdAt,JSON.stringify(e)); return structuredClone(e); }
+ get(id:string):Execution { const row=this.db.query(`SELECT json FROM ${this.table} WHERE id=?`).get(id) as {json:string}|null; if(!row)throw Error('Execution not found'); return JSON.parse(row.json) as Execution; }
  outstanding() { return this.all().find(e=>!e.settled); }
- prepare(input:{purpose:Execution['purpose'];subject:string;basis?:string;evidenceRefs?:string[];revision:number;visibilityRevision:number;prompt:string;tools:Target[];selection?:{providerId?:string;model?:string};principal?:{moduleId:string;hash:string}}, now:string, budget=24, opportunityBudget=8) {
+ prepare(input:{purpose:Execution['purpose'];subject:string;basis?:string;evidenceRefs?:string[];contextRefs?:Execution['contextRefs'];resultMode?:Execution['resultMode'];capabilityBaselines?:Execution['capabilityBaselines'];revision:number;visibilityRevision:number;prompt:string;tools:Target[];selection?:{providerId?:string;model?:string};principal?:{moduleId:string;hash:string}}, now:string, budget=24, opportunityBudget=8) {
   return this.db.transaction(()=>{
    if(this.outstanding())throw Error('Previous execution or effect still requires reconciliation');
    const today=this.all().filter(e=>e.createdAt.slice(0,10)===now.slice(0,10));
@@ -54,7 +57,7 @@ export class CoreExecutionJournal {
    if(input.tools.length>100 || new Set(input.tools.map(targetKey)).size!==input.tools.length)throw Error('Invalid selected tools');
    if(input.tools.some(t=>typeof t==='string' && (/^(approvals\.(resolve|request)|secrets\.|settings\.|agent\.(run|native)|modules\.(install|remove|rollback|promote))/.test(t)))) throw Error('Autonomous tool selection includes unrestricted administration');
    const id=randomUUID(),selection=input.selection??this.modelSelection?.();
-   return this.save({id,purpose:input.purpose,subject:input.subject,basis:input.basis,...(input.evidenceRefs?{evidenceRefs:[...input.evidenceRefs]}:{}),revision:input.revision,visibilityRevision:input.visibilityRevision,principal:input.principal,key:`mind:${id}:run`,
+   return this.save({id,purpose:input.purpose,subject:input.subject,basis:input.basis,contextRefs:input.contextRefs,...(input.evidenceRefs?{evidenceRefs:[...input.evidenceRefs]}:{}),...(input.resultMode?{resultMode:input.resultMode}:{}),...(input.capabilityBaselines?{capabilityBaselines:input.capabilityBaselines}:{}),revision:input.revision,visibilityRevision:input.visibilityRevision,principal:input.principal,key:`mind:${id}:run`,
     args:{prompt:input.prompt,content:[],lane:'background',tools:input.tools,kind:'conversation',...(selection?.providerId?{providerId:selection.providerId}:{}),...(selection?.model?{providerOptions:{model:selection.model}}:{})},tools:structuredClone(input.tools),createdAt:now,activityStartedAt:null,contextId:null,runId:null,cursor:null,status:'prepared',ended:false,active:false,stopRequested:false,stopConfirmed:false,stopKey:`mind:${id}:stop`,error:null,interactions:[],facts:[],summary:'',settled:false});
   }).immediate();
  }
@@ -62,7 +65,7 @@ export class CoreExecutionJournal {
   if(keep(e))continue;
   if(!e.settled&&!e.runId&&e.status!=='prepared'){deferred++;continue;}
   if(!e.settled)e.stopRequested=true;
-  e.args={};delete e.evidenceRefs;e.interactions=[];e.facts=e.facts.map(({output:_output,...f})=>f);e.summary='';e.error=null;this.save(e);
+  e.args={};delete e.evidenceRefs;delete e.contextRefs;delete e.capabilityBaselines;e.interactions=[];e.facts=e.facts.map(({output:_output,...f})=>f);e.summary='';e.error=null;this.save(e);
  }
   // A pinned reader may retain pre-scrub bytes. Always retry, including when rows are already clean.
   try{const checkpoint=this.db.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as {busy:number};if(checkpoint.busy)deferred++;}
@@ -70,7 +73,7 @@ export class CoreExecutionJournal {
   return {deferred};}
  prune(now:string) { // Keep unresolved identities; finite recovery receipts rather than a lifetime cap.
   const floor=new Date(Date.parse(now)-30*86400000).toISOString();
-  for(const e of this.all())if(e.settled&&e.createdAt<floor)this.db.query('DELETE FROM executions WHERE id=?').run(e.id);
+  for(const e of this.all())if(e.settled&&e.createdAt<floor)this.db.query(`DELETE FROM ${this.table} WHERE id=?`).run(e.id);
  }
  close(){this.db.close();}
 }
@@ -78,10 +81,36 @@ export class CoreExecutionJournal {
 export class CoreExecutor {
  private busy=false;
  constructor(readonly journal:CoreExecutionJournal, readonly call:CoreCall, readonly hooks:ExecutionHooks){}
+ async observeResults(runId:string):Promise<Execution> {
+  const execution=this.journal.outstanding();
+  if(!execution||execution.runId!==runId||!this.contentCurrent(execution))throw Error('Current Run required to observe original results');
+  let cursor:string|undefined;
+  for(let pageNumber=0;pageNumber<5;pageNumber++){
+   const page=await this.call('agent.read',{runId,...(cursor?{cursor}:{}),limit:100,waitMs:0});
+   if(!record(page)||!Array.isArray(page.items))throw Error('Invalid Agent observation page');
+   const run=runView(page.run);
+   if(run.runId!==runId||run.contextId!==execution.contextId||!this.contentCurrent(execution))throw Error('Run changed while observing results');
+   for(const item of page.items)this.capture(execution,item);
+   if(!page.nextCursor)return execution;
+   if(typeof page.nextCursor!=='string'||page.nextCursor===cursor)throw Error('Invalid Agent observation cursor');
+   cursor=page.nextCursor;
+  }
+  throw Error('Original results exceed the bounded observation window');
+ }
  async reconcile(now=new Date().toISOString()) {
   if(this.busy)return; this.busy=true;
   try {
-   let e=this.journal.outstanding(); if(!e)return; e=this.refresh(e.id);
+   let e=this.journal.outstanding(); if(!e)return;
+   const identity=this.hooks.identity?.();
+   if(this.hooks.identity&&!identity)return;
+   e=this.refresh(e.id);
+   if(identity&&e.principal&&e.principal.moduleId!==identity.moduleId)throw Error('Execution belongs to another application');
+   if(e.versionRecovery){await this.settle(e);return;}
+   if(identity&&(e.principal?.hash!==identity.hash)&&(e.principal||e.status!=='prepared')){
+    const recovered=await this.recoverVersion(e,identity);
+    if(!recovered)return;
+    e=recovered;
+   }
    if(hasTerminalObservation(e)&&e.facts.every(f=>f.status!=='unknown')){e.stopConfirmed=true;this.journal.save(e);await this.settle(e);return;}
    if(e.status==='settling'){await this.settle(e);return;}
    const current=this.hooks.current(e);
@@ -90,8 +119,21 @@ export class CoreExecutor {
     // Even when withdrawn, prepared/unknown requests must query the *original* command identity.
     // Pure prepared commands have no dispatch intent yet and may be cancelled without dispatch.
     if(e.stopRequested && e.status==='prepared'){e.status='failed';e.ended=true;e.active=false;e.stopConfirmed=true;this.journal.save(e);await this.settle(e);return;}
+    e.principal ??= identity;
     e.status='unknown';this.journal.save(e); // durable before external call
-    const receipt=await this.call('agent.run',e.args,{key:e.key});
+    let receipt:unknown;
+    try {receipt=await this.call('agent.run',e.args,{key:e.key});}
+    catch(error){
+     if(!record(error)||error.reason!=='unsupported'||error.message!=='Provider does not support direct Run tools')throw error;
+     const tools=e.tools.map(tool=>typeof tool==='string'?tool:{moduleId:tool.moduleId,tool:tool.tool});
+     if(!e.tools.some(tool=>typeof tool!=='string'&&tool.direct))throw error;
+     const proof=await this.call('agent.recover',{requestKey:e.key,...(e.principal?{sourceHash:e.principal.hash}:{})});
+     if(!record(proof)||proof.state!=='unadmitted')throw error;
+     e=this.refresh(e.id);
+     e.key=`mind:${e.id}:deferred`;e.tools=tools;e.args={...e.args,tools};e.status='prepared';
+     this.journal.save(e);
+     return;
+    }
     e=this.refresh(e.id);const run=runView(receipt);
     if(e.runId&&(e.runId!==run.runId||e.contextId!==run.contextId))throw Error('Run receipt identity mismatch');
     e.runId=run.runId;e.contextId=run.contextId;e.status='running';e.active=run.active;
@@ -120,8 +162,44 @@ export class CoreExecutor {
     if(page.ended&&!next&&!run.active&&(!e.stopRequested||e.stopConfirmed)){await this.settle(e);return;}
     if(!next)break;
    }
-  } catch(error){const outstanding=this.journal.outstanding();if(outstanding){const e=this.refresh(outstanding.id);e.error=this.contentCurrent(e)?errorText(error):null;if(e.status!=='settling')e.status='unknown';this.journal.save(e);}console.error(JSON.stringify({component:'mind',event:'execution_reconciliation_failed',error:errorText(error)}));}
+  } catch(error){
+   const outstanding=this.journal.outstanding();
+   if(outstanding){
+    const e=this.refresh(outstanding.id);
+    e.error=this.contentCurrent(e)?errorText(error):null;
+    if(e.status!=='settling')e.status='unknown';
+    this.journal.save(e);
+   }
+   console.error(JSON.stringify({component:'mind',event:'execution_reconciliation_failed',error:errorText(error)}));
+  }
   finally{this.busy=false;}
+ }
+ private async recoverVersion(e:Execution,identity:NonNullable<Execution['principal']>){
+  const args=e.runId&&e.contextId?{runId:e.runId,contextId:e.contextId}
+   :{...(e.principal?{sourceHash:e.principal.hash}:{}),requestKey:e.key};
+  const proof=e.status==='prepared'?{state:'unadmitted'}:await this.call('agent.recover',args);
+  e=this.refresh(e.id);
+  if(!record(proof))throw Error('Invalid Agent recovery proof');
+  if(proof.state==='unadmitted'){
+   if(e.runId)throw Error('Admitted Run cannot be recovered as unadmitted');
+   e.versionRecovery='unadmitted';e.ended=true;e.active=false;e.stopConfirmed=true;
+  }else if((proof.state==='current'||proof.state==='pending'||proof.state==='stopped'&&typeof proof.effectsPending==='boolean')
+   &&typeof proof.runId==='string'&&typeof proof.contextId==='string'){
+   if(e.runId&&(e.runId!==proof.runId||e.contextId&&e.contextId!==proof.contextId))throw Error('Agent recovery identity mismatch');
+   e.runId=proof.runId;e.contextId=proof.contextId;
+   if(proof.state==='current'){
+    if(e.principal)throw Error('Previous version Run belongs to the current version');
+    e.principal=identity;
+    return this.journal.save(e);
+   }
+   e.stopConfirmed=proof.state==='stopped';e.active=!e.stopConfirmed;e.ended=e.stopConfirmed;
+   if(proof.state==='stopped'&&!proof.effectsPending)e.versionRecovery='stopped';
+  }else throw Error('Invalid Agent recovery proof');
+  e.stopRequested=true;e.status='unknown';e.interactions=[];delete e.terminalStatus;
+  e.error=e.versionRecovery?null:e.stopConfirmed?'Previous version stopped with unresolved tool effects':'Waiting for confirmed stop of previous version';
+  if(e.versionRecovery)e.facts=[];
+  this.journal.save(e);
+  if(e.versionRecovery)await this.settle(e);
  }
  /** Async replies may only update observations on the latest journal row, never restore a pre-withdrawal snapshot. */
  private refresh(id:string){const e=this.journal.get(id);this.scrubStale(e);return e;}
@@ -131,7 +209,7 @@ export class CoreExecutor {
   if(!e.settled)e.stopRequested=true;
   // Unknown dispatches retain the exact original arguments until their run identity is recovered.
   if(!e.settled&&!e.runId&&e.status!=='prepared')return;
-  e.args={};delete e.evidenceRefs;e.interactions=[];e.facts=e.facts.map(({output:_output,...f})=>f);e.summary='';e.error=null;
+  e.args={};delete e.evidenceRefs;delete e.contextRefs;delete e.capabilityBaselines;e.interactions=[];e.facts=e.facts.map(({output:_output,...f})=>f);e.summary='';e.error=null;
  }
  private capture(e:Execution,raw:unknown){
   if(!record(raw)||raw.kind!=='tool-result'||!record(raw.payload)||raw.payload.type!=='tool-result'||!record(raw.payload.value))return;
@@ -153,7 +231,7 @@ export class CoreExecutor {
   if(e.runId&&e.stopRequested&&!e.stopConfirmed){e.status='unknown';this.journal.save(e);return;}
   if(e.facts.some(f=>f.status==='unknown')){e.status='unknown';e.error=this.contentCurrent(e)?'Original tool effect remains unknown; no new execution will start':null;this.journal.save(e);return;}
   e.status='settling';this.journal.save(e);
-  await this.hooks.settle(e);e=this.journal.get(e.id);e.settled=true;e.status=e.terminalStatus==='finished'&&!e.stopRequested?'finished':'failed';e.args={};delete e.evidenceRefs;e.interactions=[];e.facts=e.facts.map(({output:_output,...f})=>f);this.journal.save(e);
+  await this.hooks.settle(e);e=this.journal.get(e.id);e.settled=true;e.status=e.terminalStatus==='finished'&&!e.stopRequested?'finished':'failed';e.args={};delete e.evidenceRefs;delete e.contextRefs;delete e.capabilityBaselines;e.interactions=[];e.facts=e.facts.map(({output:_output,...f})=>f);this.journal.save(e);
  }
  async stop(){const e=this.journal.outstanding();if(e){e.stopRequested=true;this.journal.save(e);await this.reconcile();}}
 }

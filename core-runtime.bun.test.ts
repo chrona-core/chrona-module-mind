@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CoreMindStore } from './core-store';
 import { CoreMindService } from './core-service';
+import { ApplicationObservations, recordObservationContradiction } from './application-observations';
 import { CoreActions, type DocumentArtifact } from './core-actions';
 import { CoreRuntime, RUNTIME_ACCESS } from './core-runtime';
 import type { CoreCall, Target, ToolFact } from './core-execution';
 import type { CoreAccess, ProgressCandidate } from './core-types';
 import type { VerdictInput } from './core-verification';
-import { assertInterleavedSettlementConverges } from '../../__testing__/state-machine-invariants';
+import { assertInterleavedSettlementConverges } from '../Chrona/packages/kernel/src/__testing__/state-machine-invariants';
 
 const identity = { moduleId: 'mind-integration', hash: 'mind-current-version' };
 const owner: CoreAccess = { subject: 'owner', role: 'owner', scopes: [{}] };
@@ -33,7 +34,7 @@ class AgentGateway {
   finish(id: string, status = 'finished') { const run = this.get(id); run.status = status; run.active = false; run.ended = true; this.save(run); }
   result(id: string, tool: string, output: unknown, callId = tool) {
     const run = this.get(id), target = { moduleId: identity.moduleId, tool };
-    expect(run.args.tools as Target[]).toContainEqual(target);
+    expect(run.args.tools as Target[]).toContainEqual(expect.objectContaining(target));
     expect(run.active).toBe(true);
     const value: ToolFact = { ...identity, runId: id, callId, target, status: 'succeeded', outputState: 'complete', output: { json: JSON.stringify(output) } };
     run.items.push({ kind: 'tool-result', payload: { type: 'tool-result', value } });
@@ -42,7 +43,7 @@ class AgentGateway {
   }
   readonly call: CoreCall = async (target, args, options) => {
     if (target === 'modules.list') return { items: [{ id: identity.moduleId, name: 'mind' }], nextCursor: null };
-    if (target === 'modules.describe') return { items: [], nextCursor: null };
+    if (target === 'modules.tools') return { items: [], nextCursor: null };
     if (target === 'agent.run') {
       expect(options?.key).toBeTruthy();
       const prior = this.db.query('SELECT json FROM runs WHERE key=?').get(options!.key!) as { json: string } | null;
@@ -75,11 +76,12 @@ class Harness {
   runtime!: CoreRuntime;
   now = new Date().toISOString();
   advance(ms: number) { this.now = new Date(Date.parse(this.now) + ms).toISOString(); }
-  constructor() { this.open(); }
+  constructor(private readonly holdPursuitWorkers = false) { this.open(); }
   private open() {
     this.store = new CoreMindStore(this.directory); this.service = new CoreMindService(this.store, { now: () => this.now });
     this.actions = new CoreActions(this.directory, this.service);
-    this.runtime = new CoreRuntime(this.store, this.service, this.gateway.call, () => identity, this.actions, () => this.now);
+    this.runtime = new CoreRuntime(this.store, this.service, this.gateway.call, () => identity, this.actions, () => this.now,
+      { blockedPursuit: () => this.holdPursuitWorkers });
   }
   restart() { this.runtime.close(); this.actions.close(); this.store.close(); this.open(); }
   cleanup() { this.runtime.close(); this.actions.close(); this.store.close(); this.gateway.close(); rmSync(this.directory, { recursive: true, force: true }); }
@@ -125,7 +127,7 @@ class Harness {
       expect(verifier).toBeDefined(); expect(verifier.runId).toBeTruthy();
       expect(requests.map(request => request.requestId)).toContain(verifier.subject);
       expect(accepted.has(verifier.subject)).toBe(false);
-      expect(verifier.tools).toEqual([{ moduleId: identity.moduleId, tool: 'admission-verdict' }]);
+      expect(verifier.tools).toEqual([{ moduleId: identity.moduleId, tool: 'admission-verdict', direct: true }]);
       const runs = this.gateway.runs();
       expect(runs).toHaveLength(2 + n);
       expect(new Set(runs.map(run => run.runId)).size).toBe(runs.length);
@@ -146,6 +148,7 @@ class Harness {
       expect(this.store.read().actions).toEqual([]);
       expect(this.runtime.journal.outstanding()).toBeUndefined();
       expect(this.gateway.runs()).toHaveLength(2 + n);
+      if (n === 0) this.store.update(tx => tx.setMeta({ ...tx.meta(), visibilityRevision: tx.meta().visibilityRevision + 1 }));
       this.gateway.finish(verifier.runId!); await this.runtime.tick(true);
       expect(this.runtime.admission.view(request.requestId).status).toBe('applied');
       accepted.add(request.requestId);
@@ -161,10 +164,10 @@ class Harness {
       document: { title: 'Original discovery run', body } }, access)).toThrow('responsibility');
     return { evidence, worker };
   }
-  produce(worker: Run, key = 'itinerary', documentBody = body): { document: DocumentArtifact; candidate: ProgressCandidate } {
-    const document = this.actions.create({ ...this.mutation(`${key}:document`), target: 'document', arguments: {}, document: { title: 'Train itinerary', body: documentBody } }, this.workerAccess());
+  produce(worker: Run, key = 'itinerary', documentBody = body, expectedVisibilityRevision = this.store.read().visibilityRevision): { document: DocumentArtifact; candidate: ProgressCandidate } {
+    const document = this.actions.create({ ...this.mutation(`${key}:document`), expectedVisibilityRevision, target: 'document', arguments: {}, document: { title: 'Train itinerary', body: documentBody } }, this.workerAccess());
     this.gateway.result(worker.runId, 'action', document, `create-${key}`);
-    const progress = this.service.progress({ ...this.mutation(`${key}:progress`), summary: 'Itinerary ready for independent review',
+    const progress = this.service.progress({ ...this.mutation(`${key}:progress`), expectedVisibilityRevision, summary: 'Itinerary ready for independent review',
       artifactRefs: [document.ref], originalReceiptRef: `create-${key}`, evidenceRefs: this.pursuit.evidenceRefs, desiredStatus: 'done' }, this.workerAccess());
     this.gateway.result(worker.runId, 'progress', progress);
     return { document, candidate: progress.value! };
@@ -180,11 +183,82 @@ class Harness {
   }
 }
 
+test('QQ evidence can update its investigation and open separate reporting work through Mind admission', async () => {
+  const f = new Harness(true);
+  try {
+    const caller = { module: 'qq', moduleId: 'qq-observations-source', hash: 'qq-version' };
+    const pointId = 'qq.execution_failed';
+    const observations = new ApplicationObservations(f.store, f.service, () => Date.parse(f.now));
+    observations.register(caller.moduleId, caller.hash, { schema: 1, points: [{ id: pointId, operation: 'QQ message execution',
+      trigger: 'Confirmed failure', source: 'index.ts', symbol: 'finish', windowMs: 60_000, maxCount: 1000,
+      fields: ['pointId', 'eventId', 'count', 'firstAt', 'lastAt'] }] });
+    const report = (id: string) => ({ pointId, eventId: `f${id.repeat(64)}`, count: 1, firstAt: f.now, lastAt: f.now });
+    const first = report('1'), second = report('2');
+    expect(observations.receive(caller, first)).toMatchObject({ accepted: true });
+    const firstEvidence = f.store.read().evidence.find(e => e.eventId === first.eventId)!;
+    const mutation = { expectedVisibilityRevision: f.store.read().visibilityRevision, scope: {}, reason: 'improvement' as const };
+    const existing = f.service.pursue({ ...mutation, actionKey: 'existing-qq-investigation', expectedRevision: 0,
+      semanticKey: 'qq-confirmed-failure', goal: 'Investigate confirmed QQ execution failures',
+      completionCriteria: ['Identify the failure from the actual execution result'], evidenceRefs: [firstEvidence.id] }, owner).value!;
+    expect(observations.receive(caller, second)).toMatchObject({ accepted: true });
+    for (let i = 0; i < 3; i++) {
+      expect(observations.receive(caller, { ...second, page: 'private-observation-fixture' })).toMatchObject({ error: { message: 'invalid_fields' } });
+    }
+    const evidence = f.store.read().evidence;
+    const followUp = evidence.find(e => e.eventId === second.eventId)!;
+    const rule = evidence.find(e => e.eventId.startsWith('observation-rule:'))!;
+    await f.runtime.tick(true);
+    const run = f.gateway.runs()[0]!;
+    expect(run.args.prompt).toContain(existing.id);
+    expect(run.args.prompt).toContain(followUp.id);
+    expect(run.args.prompt).toContain(rule.id);
+    expect(run.args.prompt).not.toContain('private-observation-fixture');
+    const access = f.workerAccess();
+    const update = f.runtime.admission.enqueue('pursue', { ...mutation, id: existing.id, actionKey: 'attach-qq-repeat',
+      expectedRevision: existing.revision, semanticKey: 'qq-confirmed-failure', goal: existing.goal,
+      completionCriteria: existing.completionCriteria, evidenceRefs: [followUp.id] }, access);
+    const quality = f.runtime.admission.enqueue('pursue', { ...mutation, actionKey: 'investigate-qq-reporting',
+      expectedRevision: 0, semanticKey: 'qq-invalid-observations', goal: 'Investigate invalid QQ observation reports',
+      completionCriteria: ['Find why the reporter exceeds its field contract'], evidenceRefs: [rule.id] }, access);
+    f.gateway.result(run.runId, 'pursue', update, 'update');
+    f.gateway.result(run.runId, 'pursue', quality, 'quality');
+    f.gateway.finish(run.runId);
+    await f.runtime.tick(true);
+    const verifier = f.runtime.admission.outstanding()!;
+    const request = f.runtime.admission.view(update.requestId);
+    expect(verifier.subject).toBe(update.requestId);
+    const verdict = f.runtime.admission.verdict({ requestId: update.requestId, candidateDigest: request.candidateDigest,
+      targetDigest: request.targetDigest, sourceDigest: request.sourceDigest, decision: 'accepted',
+      reason: 'The second confirmed QQ failure supports the same existing investigation.' }, { ...identity, runId: verifier.runId! });
+    f.gateway.result(verifier.runId!, 'admission-verdict', verdict);
+    f.gateway.finish(verifier.runId!);
+    await f.runtime.tick(true);
+    const pursuits = f.store.read().pursuits;
+    expect(pursuits).toHaveLength(2);
+    expect(pursuits.find(p => p.id === existing.id)?.evidenceRefs).toEqual([firstEvidence.id, followUp.id]);
+    expect(pursuits.find(p => p.id !== existing.id)?.evidenceRefs).toEqual([rule.id]);
+    const runsBefore = f.gateway.runs().length;
+    for (const report of [first, second]) {
+      expect(recordObservationContradiction(f.store, f.service, caller, { executionObservationId: report.eventId,
+        execution: { state: 'finished', active: false, terminalConfirmed: true } })).toMatchObject({ accepted: true });
+    }
+    await f.runtime.tick(true);
+    const later = f.gateway.runs().at(-1)!;
+    expect(f.gateway.runs()).toHaveLength(runsBefore + 1);
+    expect(later.args.prompt).toContain('multiple independently contradicted first reports');
+    for (const correction of f.store.read().evidence.filter(e => e.kind === 'result')) {
+      expect(later.args.prompt).toContain(correction.id);
+    }
+  } finally { f.cleanup(); }
+});
+
 test('ingested evidence becomes understanding and a pursuit; bound actual work completes only after a separate terminal verifier reads and accepts the artifact', async () => {
   const f = new Harness(); try {
     const { evidence, worker } = await f.discover();
     expect(f.store.read().understandings[0]).toMatchObject({ value: 'Prefers trains', supportingRefs: [evidence], status: 'active' });
-    const { document, candidate } = f.produce(worker);
+    const visibility = f.store.read().visibilityRevision;
+    f.store.update(tx => tx.setMeta({ ...tx.meta(), visibilityRevision: visibility + 1 }));
+    const { document, candidate } = f.produce(worker, 'itinerary', body, visibility);
     expect(f.actions.read(document.ref).body).toBe(body);
     await f.runtime.tick(true);
     expect(f.pursuit.status).toBe('active'); expect(f.runtime.verification.outstanding()).toBeUndefined(); expect(f.gateway.runs()).toHaveLength(4);
@@ -193,11 +267,11 @@ test('ingested evidence becomes understanding and a pursuit; bound actual work c
     f.gateway.finish(worker.runId); await f.runtime.tick(true);
     const verifier = f.runtime.verification.outstanding()!;
     expect(verifier.runId).not.toBe(worker.runId); expect(verifier.contextId).not.toBe(worker.contextId);
-    expect(verifier.tools).toEqual(['artifact', 'detail', 'verdict'].map(tool => ({ moduleId: identity.moduleId, tool })));
+    expect(verifier.tools).toEqual(['verdict'].map(tool => ({ moduleId: identity.moduleId, tool, direct: true })));
     expect(f.pursuit.status).toBe('active'); expect(f.pursuit.currentActor?.runRef).toBe(worker.runId);
     f.restart();
     const read = f.actions.read(document.ref);
-    expect(read.body).toBe(body); f.gateway.result(verifier.runId!, 'artifact', read);
+    expect(read.body).toBe(body);
     const receipt = f.verdict(document, candidate); f.gateway.result(verifier.runId!, 'verdict', receipt);
     await f.runtime.tick(true); expect(f.pursuit.status).toBe('active'); expect(f.pursuit.verification).toBeUndefined();
     f.gateway.finish(verifier.runId!); await f.runtime.tick(true);
@@ -208,9 +282,41 @@ test('ingested evidence becomes understanding and a pursuit; bound actual work c
   } finally { f.cleanup(); }
 });
 
+test('an invalidated proposal leaves the source available for a fresh understanding run after restart', async () => {
+  const f = new Harness(); try {
+    const evidenceId = f.ingest('Please remember that I prefer trains.');
+    await f.runtime.tick(true);
+    const original = f.gateway.runs()[0];
+    const proposal = f.runtime.admission.enqueue('remember', { actionKey: 'old-preference', expectedRevision: 0,
+      expectedVisibilityRevision: 0, kind: 'preference', value: 'Prefers trains', scope,
+      explicitness: 'explicit', supportingRefs: [evidenceId] }, f.workerAccess());
+    f.gateway.result(original.runId, 'remember', proposal);
+    f.gateway.finish(original.runId);
+    await f.runtime.tick(true);
+    const verifier = f.runtime.admission.outstanding()!;
+    expect(verifier.subject).toBe(proposal.requestId);
+    f.store.update(tx => {
+      const evidence = tx.get('evidence', evidenceId)!;
+      evidence.content = { text: 'Please remember that I prefer buses.', truncated: false };
+      tx.put('evidence', evidence);
+    });
+    f.runtime.cleanupWithdrawn();
+    f.restart();
+    f.gateway.finish(verifier.runId!, 'cancelled');
+    await f.runtime.tick(true);
+    expect(f.runtime.admission.view(proposal.requestId).status).toBe('invalidated');
+    expect(f.store.read().understandings).toEqual([]);
+    expect(f.gateway.runs()).toHaveLength(3);
+    expect(f.gateway.runs().at(-1)!.args.prompt).toContain('I prefer buses');
+  } finally { f.cleanup(); }
+});
+
 test('ordinary conversation settles a durable no-op watermark without creating understanding, pursuit or artifacts', async () => {
   const f = new Harness(); try {
-    f.ingest('What is 2 + 2?'); await f.runtime.tick(true);
+    f.ingest('What is 2 + 2?');
+    f.store.update(tx => tx.put('checkpoint', { id: 'other', sourceIdentity: 'other', epoch: '1', revision: 1,
+      scopeRevision: 1, cursor: '0', coverage: { complete: false }, capturedAt: f.now }));
+    await f.runtime.tick(true);
     const run = f.gateway.runs()[0]; expect(String(run.args.prompt)).toContain('What is 2 + 2?');
     f.gateway.finish(run.runId); await f.runtime.tick(true); f.restart(); await f.runtime.tick(true);
     const state = f.store.read(); expect(state.understandings).toEqual([]); expect(state.pursuits).toEqual([]); expect(state.actions).toEqual([]);
@@ -305,7 +411,6 @@ for (const decision of ['needs-work', 'rejected'] as const) test(`independent ${
     const { worker } = await f.discover(); const { document, candidate } = f.produce(worker);
     f.gateway.finish(worker.runId); await f.runtime.tick(true);
     const verifier = f.runtime.verification.outstanding()!;
-    f.gateway.result(verifier.runId!, 'artifact', f.actions.read(document.ref));
     f.gateway.result(verifier.runId!, 'verdict', f.verdict(document, candidate, decision));
     f.gateway.finish(verifier.runId!); await f.runtime.tick(true);
     expect(f.pursuit.status).not.toBe('done'); expect(f.runtime.lastError).toBeNull(); expect(f.pursuit.currentActor).toBeUndefined();
@@ -321,7 +426,6 @@ for (const decision of ['needs-work', 'rejected'] as const) test(`independent ${
     expect(repaired.document.digest).not.toBe(document.digest); f.gateway.finish(repair.runId); await f.runtime.tick(true);
     const secondVerifier = f.runtime.verification.outstanding()!;
     expect(secondVerifier.runId).not.toBe(verifier.runId); expect(secondVerifier.runId).not.toBe(repair.runId);
-    f.gateway.result(secondVerifier.runId!, 'artifact', f.actions.read(repaired.document.ref));
     f.gateway.result(secondVerifier.runId!, 'verdict', f.verdict(repaired.document, repaired.candidate));
     f.gateway.finish(secondVerifier.runId!); await f.runtime.tick(true);
     expect(f.pursuit.status).toBe('done'); expect(f.pursuit.artifactRefs).toEqual([repaired.document.ref]); expect(f.pursuit.currentActor).toBeUndefined();
@@ -334,7 +438,6 @@ test('a failed independent verifier cannot establish completion even with a pers
     const { worker } = await f.discover(); const { document, candidate } = f.produce(worker);
     f.gateway.finish(worker.runId); await f.runtime.tick(true);
     const verifier = f.runtime.verification.outstanding()!;
-    f.gateway.result(verifier.runId!, 'artifact', f.actions.read(document.ref));
     const receipt = f.verdict(document, candidate);
     f.gateway.result(verifier.runId!, 'verdict', receipt);
     f.gateway.finish(verifier.runId!, 'failed'); await f.runtime.tick(true);
@@ -345,12 +448,12 @@ test('a failed independent verifier cannot establish completion even with a pers
   } finally { f.cleanup(); }
 });
 
-for (const missing of ['artifact-read', 'selected-verdict-result'] as const) test(`a terminal verifier missing ${missing} cannot complete from a submitted verdict alone`, async () => {
+for (const missing of ['selected-verdict-result'] as const) test(`a terminal verifier missing ${missing} cannot complete from a submitted verdict alone`, async () => {
   const f = new Harness(); try {
     const { worker } = await f.discover(); const { document, candidate } = f.produce(worker);
     f.gateway.finish(worker.runId); await f.runtime.tick(true);
     const verifier = f.runtime.verification.outstanding()!;
-    if (missing !== 'artifact-read') f.gateway.result(verifier.runId!, 'artifact', f.actions.read(document.ref));
+
     const receipt = f.verdict(document, candidate);
     if (missing !== 'selected-verdict-result') f.gateway.result(verifier.runId!, 'verdict', receipt);
     f.gateway.finish(verifier.runId!); await f.runtime.tick(true);
@@ -443,7 +546,6 @@ test('relabeling rejected artifact bytes as active progress cannot buy another a
  const f=new Harness();try{
   const {worker}=await f.discover(),first=f.produce(worker);f.gateway.finish(worker.runId);await f.runtime.tick(true);
   const verifier=f.runtime.verification.outstanding()!;
-  f.gateway.result(verifier.runId!,'artifact',f.actions.read(first.document.ref));
   f.gateway.result(verifier.runId!,'verdict',f.verdict(first.document,first.candidate,'needs-work'));
   f.gateway.finish(verifier.runId!);await f.runtime.tick(true);f.advance(60000);await f.runtime.tick(true);
   const repair=f.gateway.runs().at(-1)!;
@@ -465,7 +567,6 @@ test('verification failure before or after runtime waiting converges to one pers
     return {f,first,verifier:f.runtime.verification.outstanding()!};
    },
    resolveExternally:async({f,first,verifier})=>{
-    f.gateway.result(verifier.runId!,'artifact',f.actions.read(first.document.ref));
     f.gateway.result(verifier.runId!,'verdict',f.verdict(first.document,first.candidate,'needs-work'));
     f.gateway.finish(verifier.runId!);
    },
@@ -480,3 +581,16 @@ test('verification failure before or after runtime waiting converges to one pers
   });
  }finally{for(const f of fixtures)f.cleanup();}
 },15000);
+
+
+test('a verifier that produces no verdict leaves a verification wait without repeating the worker',async()=>{
+ const f=new Harness();try{
+  const {worker}=await f.discover();f.produce(worker);f.gateway.finish(worker.runId);await f.runtime.tick(true);
+  const verifier=f.runtime.verification.outstanding()!;
+  f.gateway.finish(verifier.runId!);await f.runtime.tick(true);
+  expect(f.pursuit).toMatchObject({status:'waiting',waitFor:'verification'});
+  expect(f.pursuit.currentActor).toBeUndefined();
+  f.restart();f.advance(86400000);await f.runtime.tick(true);
+  expect(f.gateway.runs()).toHaveLength(5);
+ }finally{f.cleanup();}
+});

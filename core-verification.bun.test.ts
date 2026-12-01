@@ -1,4 +1,5 @@
 import { test, expect } from 'bun:test';
+import { artifactToolResult } from './core-artifact';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,7 @@ const binding = { ...identity, runId: 'verifier-run' };
 const fact = (tool: string, output: unknown, callId = tool, runId = binding.runId): ToolFact =>
   ({ runId, callId, target: { moduleId: identity.moduleId, tool }, ...identity, status: 'succeeded', outputState: 'complete', output: { json: JSON.stringify(output) } });
 const item = (value: ToolFact) => ({ kind: 'tool-result', payload: { type: 'tool-result', value } });
-function fixture() {
+function fixture(lifecycleFacts?: () => unknown[], foreground: boolean | 'evidence-only' = false, long = false) {
   const directory = mkdtempSync(join(tmpdir(), 'mind-verification-'));
   const store = new CoreMindStore(directory), service = new CoreMindService(store), actions = new CoreActions(directory, service);
   const workers = new CoreExecutionJournal(directory);
@@ -31,13 +32,16 @@ function fixture() {
     object: { kind: 'message', id: 'user-message', revision: 1 }, kind: 'message', scope: {}, actor: 'user', origin: { rootId: 'user-message' },
     occurredAt: now, receivedAt: now, scopeRevision: 1, visibilityRevision: 0, sourceDigest: 'source',
     content: { text: 'Use the published timetable: depart 09:00, arrive 11:30; I need to arrive before noon.', truncated: false } };
-  store.update(tx => { tx.put('evidence', evidence); tx.put('pursuit', p); });
+  const answer = { ...evidence, id: 'foreground-answer', sourceKind: 'chat' as const, kind: 'result' as const, actor: 'assistant' as const,
+    content: { text: 'Take the 09:00 train, arriving at 11:30 before noon.', truncated: false } };
+  store.update(tx => { tx.put('evidence', evidence); if (foreground) tx.put('evidence', answer); tx.put('pursuit', p); });
+  if (foreground) worker.evidenceRefs = [answer.id];
   const access: CoreAccess = { subject: 'runtime', role: 'runtime', scopes: [{}], execution: { actor: 'worker', runRef: 'worker-run' } };
   const document = actions.create({ actionKey: 'create-document', pursuitId: 'p', expectedRevision: 2, expectedVisibilityRevision: 0,
-    target: 'document', arguments: {}, document: { title: 'Train itinerary', body: 'Take the 09:00 train, arriving at 11:30 before noon. Source: the user-provided published timetable.' } }, access);
+    target: 'document', arguments: {}, document: { title: 'Train itinerary', body: 'Take the 09:00 train, arriving at 11:30 before noon. Source: the user-provided published timetable.' + (long ? ' Timetable appendix.'.repeat(850) : '') } }, access);
   const candidate = service.progress({ actionKey: 'progress', pursuitId: 'p', expectedRevision: 2, expectedVisibilityRevision: 0,
-    summary: 'Train itinerary ready for independent checking', artifactRefs: [document.ref], originalReceiptRef: 'original-action', evidenceRefs: ['e'], desiredStatus: 'done' }, access).value!;
-  worker.facts = [fact('action', document, 'original-action', 'worker-run'), fact('progress', { value: candidate }, 'progress', 'worker-run')];
+    summary: 'Train itinerary ready for independent checking', artifactRefs: foreground === 'evidence-only' ? [] : [document.ref], originalReceiptRef: foreground === 'evidence-only' ? answer.id : 'original-action', evidenceRefs: foreground ? ['e', answer.id] : ['e'], desiredStatus: 'done' }, access).value!;
+  worker.facts = [fact('action', artifactToolResult(document), 'original-action', 'worker-run'), fact('progress', { value: candidate }, 'progress', 'worker-run')];
   workers.save(worker);
   const state = { active: true, loseRunReply: false, runCalls: [] as Array<{ key?: string; args: Record<string, unknown> }>,
     items: [] as unknown[], ended: false, verifierActive: true, stopConfirmed: false, stopCalls: 0 };
@@ -52,10 +56,10 @@ function fixture() {
       items: state.items, ended: state.ended, nextCursor: null, interactions: [] };
     throw Error(`Unexpected verifier target ${JSON.stringify(target)}`);
   };
-  const options = { store, actions, call, self: () => identity, hasActiveRun: () => state.active };
+  const options = { store, actions, call, lifecycleFacts, self: () => identity, hasActiveRun: () => state.active };
   let verification = new CoreVerification(directory, options);
   const request = verification.prepare(candidate.id, worker, now);
-  const input: VerdictInput = { requestId: request.id, candidateRef: candidate.receipt, artifacts: [{ ref: document.ref, digest: document.digest }],
+  const input: VerdictInput = { requestId: request.id, candidateRef: candidate.receipt, artifacts: foreground === 'evidence-only' ? [] : [{ ref: document.ref, digest: document.digest }],
     decision: 'accepted', observations: [{ criterion: p.completionCriteria[0], satisfied: true,
       observation: 'The full document gives 09:00 and 11:30, matches the original timetable, and arrives before noon.',
       artifactRefs: [document.ref], excerpt: 'Take the 09:00 train, arriving at 11:30 before noon.' }] };
@@ -63,7 +67,10 @@ function fixture() {
     get verification() { return verification; },
     restart() { verification.close(); verification = new CoreVerification(directory, options); },
     async start() { state.active = false; const e = workers.get(worker.id); e.settled = true; workers.save(e); await verification.reconcile(now); },
-    finish(receipt: VerdictReceipt, extra: unknown[] = []) { state.items = [item(fact('artifact', document)), ...extra, item(fact('verdict', receipt))]; state.ended = true; state.verifierActive = false; },
+    finish(receipt: VerdictReceipt, extra: unknown[] = []) {
+      state.items = [...(foreground === 'evidence-only' ? [] : [item(fact('artifact', document))]), ...extra, item(fact('verdict', receipt))];
+      state.ended = true; state.verifierActive = false;
+    },
     cleanup() { verification.close(); workers.close(); actions.close(); store.close(); rmSync(directory, { recursive: true, force: true }); } };
 }
 
@@ -73,9 +80,13 @@ test('independent local-document result uses actual VerifiedProgress and never a
     await f.start(); const args = f.state.runCalls[0].args;
     expect(args).toMatchObject({ lane: 'background', content: [], kind: 'conversation' });
     expect(args.contextId).toBeUndefined(); expect(args.model).toBeUndefined(); expect(args.profile).toBeUndefined();
-    expect(args.tools).toEqual(['artifact', 'detail', 'verdict'].map(tool => ({ moduleId: identity.moduleId, tool })));
+    expect(args.tools).toEqual([{ moduleId: identity.moduleId, tool: 'verdict', direct: true }]);
+    const {fullArtifacts,artifactReadCalls}=JSON.parse(String(args.prompt).split('\nData:\n')[1]!);
+    expect(fullArtifacts).toEqual([{ref:f.document.ref,digest:f.document.digest,body:f.document.body}]);
+    expect(artifactReadCalls).toBe(0);
     const receipt = f.verification.verdict(f.input, binding);
-    expect(f.verification.verdict(f.input, binding)).toEqual(receipt);
+    const { candidateRef, artifacts, ...observations } = f.input;
+    expect(f.verification.verdict(observations, binding)).toEqual(receipt);
     expect(f.verification.assess(f.request.id).status).toBe('pending');
     f.finish(receipt); await f.verification.reconcile(now); f.restart();
     const result = f.verification.assess(f.request.id);
@@ -85,6 +96,34 @@ test('independent local-document result uses actual VerifiedProgress and never a
     expect(result.verified?.method).toContain('module delivery excluded');
     expect(f.store.read().pursuits[0].status).toBe('active');
     expect(f.store.read().pursuits[0].currentActor?.runRef).toBe('worker-run');
+  } finally { f.cleanup(); }
+});
+
+test('only an independently accepted exact foreground answer suppresses duplicate notification', async () => {
+  const f = fixture(undefined, true); try {
+    await f.start();
+    const answer = { evidenceId: 'foreground-answer', excerpt: 'arriving at 11:30 before noon' };
+    expect(() => f.verification.verdict({ ...f.input, foregroundAnswer: { ...answer, evidenceId: 'e' } }, binding)).toThrow('authenticated result');
+    expect(() => f.verification.verdict({ ...f.input, foregroundAnswer: { ...answer, excerpt: 'arriving at 11:00' } }, binding)).toThrow('exact excerpt');
+    f.finish(f.verification.verdict({ ...f.input, foregroundAnswer: answer }, binding));
+    await f.verification.reconcile(now); f.restart();
+    expect(f.verification.assess(f.request.id).verified?.foregroundAnswered).toBe(true);
+  } finally { f.cleanup(); }
+});
+
+test('the authenticated foreground answer can satisfy the goal without creating a duplicate artifact', async () => {
+  const f = fixture(undefined, 'evidence-only'); try {
+    await f.start();
+    const args = f.state.runCalls[0].args;
+    expect(args.tools).toEqual([{ moduleId: identity.moduleId, tool: 'verdict', direct: true }]);
+    expect(args.prompt).not.toContain('mind.artifact');
+    const excerpt = 'arriving at 11:30 before noon';
+    const verdict = { ...f.input, foregroundAnswer: { evidenceId: 'foreground-answer', excerpt },
+      observations: [{ satisfied: true, observation: 'The original reply gives the 11:30 arrival before noon.', artifactRefs: [] }] };
+    expect(() => f.verification.verdict({ ...verdict, foregroundAnswer: undefined }, binding)).toThrow('authenticated foreground');
+    f.finish(f.verification.verdict(verdict, binding));
+    await f.verification.reconcile(now);
+    expect(f.verification.assess(f.request.id)).toMatchObject({ status: 'accepted', scope: 'foreground-answer', verified: { foregroundAnswered: true, artifactRefs: [] } });
   } finally { f.cleanup(); }
 });
 
@@ -111,7 +150,7 @@ test('forged adapter identity and mismatched candidate/digests cannot mint a ver
 
 test.each(['plaintext', 'invented-receipt', 'wrong-run', 'wrong-module', 'wrong-version', 'filtered', 'failed', 'unselected', 'no-artifact-read', 'partial-document', 'malformed-json'])(
 'untrusted verifier result %s never completes', async mode => {
-    const f = fixture(); try {
+    const f = fixture(undefined, false, mode === 'no-artifact-read' || mode === 'partial-document'); try {
       await f.start(); const receipt = f.verification.verdict(f.input, binding);
       const value = fact('verdict', receipt);
       if (mode === 'invented-receipt') value.output = { ...receipt, receipt: 'invented' };
@@ -162,7 +201,7 @@ test('stalled active verifier and unknown effects retain responsibility and dura
 });
 
 test.each(['artifact', 'candidate', 'goal', 'revision', 'evidence', 'visibility', 'withdrawal', 'actor', 'criteria', 'source-scope'])(
-'exact material change %s invalidates even accepted receipts', async mode => {
+'accepted receipts remain valid only while the relevant %s material is current', async mode => {
     const f = fixture(); try {
       await f.start(); const receipt = f.verification.verdict(f.input, binding); f.finish(receipt); await f.verification.reconcile(now);
       expect(f.verification.assess(f.request.id).status).toBe('accepted');
@@ -177,7 +216,9 @@ test.each(['artifact', 'candidate', 'goal', 'revision', 'evidence', 'visibility'
         if (mode === 'visibility') tx.setMeta({ ...tx.meta(), visibilityRevision: 1 });
         if (mode === 'withdrawal') tx.delete('evidence', 'e');
       });
-      expect(f.verification.assess(f.request.id).status).toBe('invalidated'); expect(f.verification.assess(f.request.id).verified).toBeUndefined();
+      const result = f.verification.assess(f.request.id);
+      expect(result.status).toBe(mode === 'visibility' ? 'accepted' : 'invalidated');
+      expect(!!result.verified).toBe(mode === 'visibility');
     } finally { f.cleanup(); }
 });
 
@@ -215,5 +256,17 @@ test('credential-bearing original evidence is refused before any verifier dispat
     const worker = { ...f.worker, facts: [f.worker.facts[0], fact('progress', { value: candidate }, 'other-progress', 'worker-run')] };
     expect(() => f.verification.prepare(candidate.id, worker, now)).toThrow('credential-free');
     expect(f.state.runCalls).toHaveLength(0);
+  } finally { f.cleanup(); }
+});
+
+
+test('a verifier loses its authority when its coordinator facts change', async () => {
+  let facts = [{ receiptId: 'receipt', activeHash: 'approved-version' }];
+  const f = fixture(() => facts);
+  try {
+    await f.start();
+    expect(f.state.runCalls[0].args.prompt).toContain('approved-version');
+    facts = [];
+    expect(() => f.verification.verdict(f.input, binding)).toThrow('actual current independent verifier');
   } finally { f.cleanup(); }
 });

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { admissionPrompt, ADMISSION_PROMPT_BYTES } from './core-admission-prompt';
+import { admissionPrompt, ADMISSION_PROMPT_BYTES } from './prompts/admission';
 
 test('the complete semantic verifier request is bounded in UTF-8 without truncating its evidence', () => {
   const data={requestId:'candidate',input:{value:'中'.repeat(3200)},evidence:[{text:'甲'.repeat(4000)},{text:'乙'.repeat(4000)}]};

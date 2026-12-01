@@ -4,27 +4,31 @@
   "entry": "index.ts",
   "keepAlive": true,
   "activated": true,
-  "authority": "owner",
+  "scopes": ["owner:tools", "activity:read"],
   "effects": [],
   "uses": [
     "modules.list",
     "modules.describe",
+    "modules.tools",
     "modules.health",
     "modules.receipt",
-    "modules.admit",
+    "approvals.request",
+    "approvals.withdraw",
     "agent.run",
     "agent.read",
     "agent.stop",
-    "timers.list",
-    "timers.set",
-    "timers.cancel",
-    "web.component-set",
+    "agent.recover",
     "web.page-set",
+    "web.publish",
     "chat.observations",
     "chat.snapshot",
     "chat.observation-inventory",
     "chat.observation-scope",
+    "chat.channel-origin",
+    "qq.auth-verification",
+    "token-usage.verification-status",
     "notify.send",
+    "notify.follow-up-status",
     "mind.context",
     "mind.detail",
     "mind.remember",
@@ -34,6 +38,7 @@
     "mind.progress",
     "mind.action",
     "mind.artifact",
+    "author.template",
     "author.prepare",
     "author.export",
     "author.import",
@@ -45,20 +50,31 @@
     "author.receipt",
     "author.source",
     "mind.applications",
-    "mind.delivery",
+    "mind.delivery-prepare",
     "author.submit",
     "pi.models",
+    "bookmarks.list",
     "mind.organized"
   ],
   "data": {
-    "schema": 1
+    "schema": 2,
+    "migrate": "migrate-storage.ts"
   },
   "tests": [
     "test.ts"
   ],
   "tools": [
     {
+      "name": "follow-up-authorized",
+      "description": "Check whether an original-conversation follow-up still allows dispatch or a reply from its source channel.",
+      "visibility": ["modules"],
+      "readOnly": true,
+      "parameters": { "type": "object", "properties": { "key": { "type": "string" }, "session": { "type": "string" }, "reply": { "type": "boolean" } }, "required": ["key", "session"] },
+      "output": { "type": "object", "properties": { "allowed": { "type": "boolean" } }, "required": ["allowed"], "additionalProperties": false }
+    },
+    {
       "name": "updates",
+      "readOnly": true,
       "description": "Read current Mind outcomes and blockers for an original conversation. Only the bound Chat application may query its own source roots; no execution or external notification.",
       "visibility": [
         "modules"
@@ -97,7 +113,8 @@
     },
     {
       "name": "context",
-      "description": "Read sourced user understanding, ongoing goals and source coverage. Scope is bounded; no Agent execution. Missing coverage remains unknown.",
+      "readOnly": true,
+      "description": "Read scoped understanding, goals and sources. To cite recent evidence before a pursuit exists, set includeEvidence and use evidence[].id.",
       "visibility": [
         "owner",
         "modules"
@@ -110,14 +127,25 @@
             "type": "string"
           },
           "scope": {
-            "type": "string"
+            "anyOf": [
+              { "type": "string", "description": "Session ID" },
+              {
+                "type": "object",
+                "properties": {
+                  "projectId": { "type": "string" },
+                  "sessionId": { "type": "string" }
+                },
+                "additionalProperties": false
+              }
+            ]
           },
           "limit": {
             "type": "number"
           },
           "maxBytes": {
             "type": "number"
-          }
+          },
+          "includeEvidence": { "type": "boolean" }
         },
         "required": []
       },
@@ -137,6 +165,7 @@
     },
     {
       "name": "overview",
+      "readOnly": true,
       "description": "Owner workspace: current understanding, continuing work, actual results, coverage and execution budget.",
       "visibility": [
         "owner"
@@ -170,6 +199,7 @@
     },
     {
       "name": "detail",
+      "readOnly": true,
       "description": "Read one item with its actual evidence and saved local artifacts.",
       "visibility": [
         "owner",
@@ -233,7 +263,7 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state"
       ]
     },
     {
@@ -268,12 +298,12 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state"
       ]
     },
     {
       "name": "pursue",
-      "description": "Create or merge continuing outcome. input JSON actionKey,expectedVisibilityRevision,expectedRevision,semanticKey,goal,completionCriteria,scope,reason,evidenceRefs,understandingRefs?. Ordinary questions need no pursuit. scope is {} or an object with only projectId/sessionId string identifiers.",
+      "description": "Create or merge a continuing outcome. JSON fields: actionKey, expectedVisibilityRevision, semanticKey, goal, completionCriteria, scope and evidenceRefs. For a paused finding set recordOnly:true. For an original question add askInOrigin:true and use the cited Chat user message origin.rootId as scope.sessionId. Otherwise supply expectedRevision, reason and optional understandingRefs. Owners can add resultAssertions with moduleId, tool, params, path and equals. Scope accepts projectId/sessionId.",
       "visibility": [
         "owner",
         "modules"
@@ -303,12 +333,12 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state"
       ]
     },
     {
       "name": "control",
-      "description": "Correct, pause, resume or end actual current item. input JSON kind,id,expectedRevision,expectedVisibilityRevision,operation,actionKey,evidenceRefs?,value?. Caller authority and user evidence checked.",
+      "description": "Correct, pause, resume or end actual current item. input JSON kind,id,expectedRevision,expectedVisibilityRevision,operation,actionKey,evidenceRefs?,value?.",
       "visibility": [
         "owner",
         "modules"
@@ -338,7 +368,7 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state"
       ]
     },
     {
@@ -373,7 +403,7 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state"
       ]
     },
     {
@@ -407,12 +437,12 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state"
       ]
     },
     {
       "name": "progress",
-      "description": "Current Mind run only: save a candidate outcome, never verified completion. input JSON pursuitId,expectedRevision,expectedVisibilityRevision,summary,artifactRefs,originalReceiptRef,evidenceRefs,desiredStatus,nextStep?,waitReason?,actionKey.",
+      "description": "Save progress for the current Mind Run. JSON: pursuitId, expectedRevision, expectedVisibilityRevision, actionKey, summary, evidenceRefs, artifactRefs?, originalReceiptRef?, desiredStatus, uncertainty?, nextStep?, waitFor?, waitReason?, wakeOnResultOf?, nextCheckAt?, watchFields?, wakeOnCapability?. For a timed external check, provide the original reusable read receipt once in originalReceiptRef, a future nextCheckAt, and exact watchFields. Completion requires verification.",
       "visibility": [
         "owner",
         "modules"
@@ -442,12 +472,12 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state"
       ]
     },
     {
       "name": "action",
-      "description": "Create a guarded document or reviewed application read. input JSON: target document or application-read, pursuitId, expectedRevision, expectedVisibilityRevision, actionKey; reads also need adapterId/params. For apps.overview, optional focus:{moduleId?,name?} returns matching records and shared notices. Original sanitized response remains readable with artifact full=true; omitted data is not verified.",
+      "description": "JSON: target=document|application-read|application-write, pursuitId, expectedRevision, expectedVisibilityRevision, actionKey. Reads use applicationTarget:{moduleId,tool} or a reviewed adapterId with exact params, optional fromReceipt or focus. If approval is needed, returns awaiting-read-approval immediately. End the run without repeating the read. Mind resumes with the original result after approval and a successful read. Writes are one-use.",
       "visibility": [
         "owner",
         "modules"
@@ -477,12 +507,14 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state",
+        "May perform one explicitly authorized application write for the active pursuit"
       ]
     },
     {
       "name": "artifact",
-      "description": "Read persisted artifact content and digest. Large results return an artifact-manifest; pass offset:0 and follow nextOffset until null to read all chunks. Offsets count UTF-16 code units. Original pursuit access remains required. For a focused application artifact, full=true reads the complete original sanitized response; omit it for the target projection.",
+      "readOnly": true,
+      "description": "Read a persisted artifact. For large artifacts follow nextOffset from offset:0 (UTF-16). full=true returns the unprojected response.",
       "visibility": [
         "owner",
         "modules"
@@ -544,7 +576,7 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Writes versioned private Mind state or performs the specifically guarded local effect"
+        "Writes private Mind state"
       ]
     },
     {
@@ -580,7 +612,7 @@
     },
     {
       "name": "recovery",
-      "description": "Owner-only: inspect backup restore guard, or explicitly authorize this exact restored memory after reviewing potentially outdated forget records. input JSON restoreId, expectedVisibilityRevision, decision: authorize-restored-memory. Not selected for autonomous agents.",
+      "description": "Inspect recovery or resume after an owner-reviewed restore.",
       "visibility": [
         "owner"
       ],
@@ -642,7 +674,7 @@
     },
     {
       "name": "applications",
-      "description": "List reviewed exact application read adapters. input JSON operation list (default), or owner-only grant with moduleId, activeHash, tool, effect read, exact params and reviewed description; revoke with adapterId. Autonomous agents cannot grant or revoke. Use mind.action target application-read for a current pursuit and real persisted response.",
+      "description": "Owner-reviewed actions. Grant: moduleId, activeHash, tool, effect=read|write, params, description. Writes need pursuitId and receiptTool, use call.key, and query {operationKey} for {operationKey,outcome}. Reads may declare requestParam:{name,kind,fromSameToolResponse?}. Owner revoke: adapterId.",
       "visibility": [
         "owner"
       ],
@@ -668,12 +700,12 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Owner may configure or revoke exact reviewed application reads"
+        "Owner may configure or revoke exact reviewed application actions"
       ]
     },
     {
       "name": "delivery",
-      "description": "Prepare exact Author material for new apps or updates (items: name,dir,intent,materialDigest; updates require baseline:{moduleId,expectedActiveHash}). Worker finishes for authenticated proof capture. Owner/Web: list, detail, submit, reconcile, withdraw, forget. Submission verifies exact admission, baseline and material; unknown results query the original receipt. Submission, approval, activation and goal verification are separate. No JSON authority fields.",
+      "description": "Owner/Web delivery records and submission. Operations: list, detail, submit, reconcile, withdraw.",
       "visibility": [
         "owner",
         "modules"
@@ -703,8 +735,52 @@
         "additionalProperties": false
       },
       "sideEffects": [
-        "Persists exact private delivery preparation and authenticated stage/admission proof",
         "The owner or enabled trusted autoSubmit coordinator submits the exact candidate; approval and activation remain separate, reconcile reads the original receipt"
+      ]
+    },
+    {
+      "name": "delivery-prepare",
+      "description": "Attach one staged Author package to the current Mind pursuit for coordinator review. This tool does not submit or activate the package.",
+      "visibility": ["modules"],
+      "idempotent": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "admissionId": {"type": "string", "description": "Admission ID returned by Author source or stage."},
+          "material": {
+            "type": "object",
+            "properties": {
+              "dir": {"type": "string", "description": "Select the directory from the original Author stage result."},
+              "intent": {
+                "type": "object",
+                "properties": {
+                  "changes": {"type": "array", "items": {"type": "string"}, "description": "Describe the verified changes."},
+                  "preserves": {"type": "array", "items": {"type": "string"}, "description": "List behavior that the delivery preserves. Use an empty array if none applies."}
+                },
+                "required": ["changes", "preserves"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["dir", "intent"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["admissionId", "material"]
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "json": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "json"
+        ],
+        "additionalProperties": false
+      },
+      "sideEffects": [
+        "Persists exact private delivery preparation and authenticated stage/admission proof"
       ]
     },
     {
@@ -739,20 +815,27 @@
     },
     {
       "name": "observe",
-      "description": "Report this calling application’s bounded operation outcome for optional Mind learning. Caller identity and version are kernel bound; reports never authorize actions.",
+      "description": "Report a version-declared observation using report. Legacy applications can use input to report operation outcomes and correlate results with parentEventId. Caller identity and version are kernel bound.",
       "visibility": [
         "modules"
       ],
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
-            "type": "string"
+          "input": {"type": "string"},
+          "report": {
+            "type": "object",
+            "properties": {
+              "pointId": {"type": "string"},
+              "eventId": {"type": "string"},
+              "count": {"type": "integer", "minimum": 1, "maximum": 10000},
+              "firstAt": {"type": "string"},
+              "lastAt": {"type": "string"}
+            },
+            "required": ["pointId", "eventId", "count", "firstAt"],
+            "additionalProperties": false
           }
-        },
-        "required": [
-          "input"
-        ]
+        }
       },
       "output": {
         "type": "object",
@@ -769,6 +852,7 @@
     },
     {
       "name": "task-view",
+      "readOnly": true,
       "description": "Read the owner’s persistent tasks, or one task and its actual progress/artifacts. User interface only; no Agent execution.",
       "visibility": [
         "owner",
