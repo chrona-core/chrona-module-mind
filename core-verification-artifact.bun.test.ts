@@ -96,7 +96,6 @@ async function fixture(kind: 'document' | 'application-read' = 'document', arriv
     setActiveHash(hash: string) { activeHash = hash; },
     async start() { await verification.reconcile(now); },
     async finish(receipt: VerdictReceipt, reads = readFacts(actions.read(document.ref, reader))) {
-      expect(reads.length + 1).toBeLessThanOrEqual(60);
       items = [...reads, fact('verdict', receipt, 'verdict')].map(item); ended = true;
       // Two passes cover the five-page observation budget.
       await verification.reconcile(now); if (verification.outstanding()) await verification.reconcile(now);
@@ -129,7 +128,7 @@ test('owner assertions use the original persisted read, and reject mismatches, u
 test.each(['document', 'application-read'] as const)('persisted >37KB Unicode %s verifies only after every retained chunk and criterion verdict', async kind => {
   const f = await fixture(kind); try {
     expect(f.document.body.length).toBeGreaterThan(37000); expect(Buffer.byteLength(f.document.body)).toBeGreaterThan(37000);
-    expect(retainedToolOutput({ json: JSON.stringify(f.document) }, false).outputState).not.toBe('complete');
+    expect(retainedToolOutput({ json: JSON.stringify(f.document) }, false).outputState).toBe('complete');
     expect(f.worker.facts[0].outputState).toBe('complete'); expect(artifactToolResult(f.document)).toMatchObject({ kind: 'artifact-manifest', offsetUnit: 'utf16', bodyLength: f.document.body.length });
     const reads = readFacts(f.actions.read(f.document.ref, reader));
     expect(reads.length).toBeGreaterThan(3); expect(reads.every(r => r.outputState === 'complete')).toBe(true);
@@ -223,16 +222,18 @@ test('adaptive chunk boundaries preserve complete retention for inline credentia
   } finally { f.close(); }
 });
 
-test('candidate admission accounts for the whole artifact set and verdict within the actual run budget', async () => {
+test('verification can read an artifact set requiring more than sixty calls', async () => {
   const body = '\u0001'.repeat(150000 - itinerary('11:30').length) + itinerary('11:30');
   const f = await fixture('document', '11:30', body); try {
+    await f.start();
+    await f.finish(f.verification.verdict(f.input, binding));
     const extra = f.actions.create({ actionKey: 'extra-document', pursuitId: 'p', expectedRevision: 2, expectedVisibilityRevision: 0,
       target: 'document', arguments: {}, document: { title: 'Extra notes', body: 'Additional published timetable context.' } }, workerAccess);
     const candidate = f.service.progress({ actionKey: 'extra-progress', pursuitId: 'p', expectedRevision: 2, expectedVisibilityRevision: 0,
       summary: 'Two artifacts ready', artifactRefs: [f.document.ref, extra.ref], originalReceiptRef: f.document.ref, evidenceRefs: ['e'], desiredStatus: 'done' }, workerAccess).value!;
     f.worker.facts.push(fact('action', artifactToolResult(extra), 'extra-action', 'worker-run'), fact('progress', { value: candidate }, 'extra-progress', 'worker-run'));
     expect(readFacts(f.document).length + readFacts(extra).length + 1).toBeGreaterThan(60);
-    expect(() => f.verification.prepare(candidate.id, f.worker, now)).toThrow('60 tool-call budget');
+    expect(f.verification.prepare(candidate.id, f.worker, now).artifacts).toHaveLength(2);
   } finally { f.close(); }
 });
 

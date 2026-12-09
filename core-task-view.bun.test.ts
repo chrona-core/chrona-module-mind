@@ -91,7 +91,7 @@ test('opportunity runs expose Author work and actual delivery state without comp
  const receipt={receiptId:'receipt',admissionId:'admission',requestKey:'request',submitter:author,state:'pending_approval',approvalId:'approval',member:{name:'calendar',moduleId:'calendar-id',hash:'c'.repeat(40),versionId:'version',expectedActiveHash:null,materialDigest:'d'.repeat(64),status:'pending_review',selected:false}};
  const call:CoreCall=async target=>{
   if(target==='modules.list')return {items:[{id:author.moduleId,name:'author',status:'active',activeHash:author.hash}],nextCursor:null};
-  if(typeof target==='object'&&target.tool==='submit')return receipt;
+  if(typeof target==='object'&&target.tool==='submit-admitted')return receipt;
   if(target==='modules.receipt')return receipt;
   throw Error('Unexpected call');
  };

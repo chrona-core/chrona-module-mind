@@ -105,11 +105,11 @@
   "artifacts": [
     {
       "path": "dist/workspace.css",
-      "sha256": "0ce776c9fb9b98fd9652fdc2296cbfc7141a2998d9a1a7c0999feadf23b9679c"
+      "sha256": "70319b7ab6aaceecb757639676b83c92a231481de086ccd3afbeafe1c0449c3a"
     },
     {
       "path": "dist/workspace.js",
-      "sha256": "57f0a45bcccd3a591b05a16fdc014376e8592e6c9e0f6560282c48fdf323c5e3"
+      "sha256": "e9867de611694213d944076a1ee9ec059eab5246a97cdd4cba8b899ee78c31fe"
     }
   ],
   "build": {

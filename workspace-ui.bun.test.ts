@@ -108,7 +108,7 @@ test('details wait for evidence; pause, resume, end and feedback use current ver
     if (tool === 'overview') return wireValue(overview([item]));
     if (tool === 'delivery') return wireValue({ items: [], nextCursor: null });
     if (tool === 'detail') { if (hold) return await new Promise(resolve => { release = resolve; }); return wireValue(item); }
-    const payload = JSON.parse(args.input); writes.push({ tool, payload });
+    const payload = args; writes.push({ tool, payload });
     if (tool === 'control') item = { ...item, paused: payload.operation === 'pause', status: payload.operation === 'end' ? 'ended' : 'active', revision: item.revision + 1 };
     return wireValue({ outcome: 'applied', value: item });
   });
@@ -134,7 +134,7 @@ test('ending a user-blocked pursuit removes it from the workbench and preserves 
     if (tool === 'detail') return wireValue(item);
     if (tool === 'delivery') return wireValue({ items: [], nextCursor: null });
     expect(tool).toBe('control');
-    expect(JSON.parse(args.input)).toMatchObject({ id: item.id, operation: 'end', expectedRevision: item.revision });
+    expect(args).toMatchObject({ id: item.id, operation: 'end', expectedRevision: item.revision });
     item = { ...item, status: 'ended', paused: true, revision: item.revision + 1 };
     return wireValue({ outcome: 'applied', value: item });
   });
@@ -170,8 +170,8 @@ test('forget requires confirmation, restores focus and reports the actual cleanu
   expect(window.document.activeElement?.textContent).toBe('取消');
   await click('取消'); await wait(() => !container.querySelector('[role=alertdialog]') && window.document.activeElement === (trigger as any));
   await click('忘记这条理解'); await click('确认忘记'); await wait(() => visible().includes('Mind 内清理：已完成'));
-  expect(writes.length).toBe(1); expect(Object.keys(writes[0].args)).toEqual(['input']);
-  expect(JSON.parse(writes[0].args.input)).toMatchObject({ target: { kind: 'understanding', id: 'u1' }, expectedVisibilityRevision: 7 });
+  expect(writes.length).toBe(1); expect(Object.keys(writes[0].args).sort()).toEqual(['actionKey', 'expectedVisibilityRevision', 'target']);
+  expect(writes[0].args).toMatchObject({ target: { kind: 'understanding', id: 'u1' }, expectedVisibilityRevision: 7 });
   expect(visible()).toContain('外部内容：未请求清理'); expect(visible()).toContain('原执行：仍需核对停止');
 });
 
@@ -188,7 +188,7 @@ test('uncertain natural submission retains input and retries exactly the same ac
   button('提交报告').click(); button('提交报告').click();
   await wait(() => visible().includes('重试原请求'));
   expect(writes.length).toBe(1); expect(container.querySelector('textarea')?.value).toBe('继续跟进论文'); expect(button('提交报告').disabled).toBe(true);
-  const first = JSON.parse(writes[0].args.input); expect(first).toMatchObject({ goal: '继续跟进论文', reason: 'explicit-goal', expectedRevision: 0, completionCriteria: ['核实并解决用户反馈：继续跟进论文', '提供具体改动和验证结果；提交或启用不等于问题解决'] });
+  const first = writes[0].args; expect(first).toMatchObject({ goal: '继续跟进论文', reason: 'explicit-goal', expectedRevision: 0, completionCriteria: ['核实并解决用户反馈：继续跟进论文', '提供具体改动和验证结果；提交或启用不等于问题解决'] });
   fail = false; await click('重试原请求'); await wait(() => container.querySelector('textarea')?.value === '');
   expect(writes.length).toBe(2); expect(writes[1]).toEqual(writes[0]);
 });
@@ -198,26 +198,26 @@ test('settings save only edited supported fields and re-read the new revision', 
   await start(async (tool, args) => {
     if (tool === 'overview') return wireValue(overview());
     if (tool === 'settings' && !args.patch) return wireValue(current);
-    saves.push(args); current = { ...current, ...JSON.parse(args.patch), revision: current.revision + 1 };
+    saves.push(args); current = { ...current, ...args.patch, revision: current.revision + 1 };
     return wireValue({ outcome: 'applied', value: current });
   }, { view: 'settings' });
   await wait(() => buttons().some(b => b.textContent === '保存设置' && !b.disabled));
-  expect(visible()).toContain('服务尚未提供可修改的预算');
+  expect(visible()).not.toContain('每日后台启动上限');
   const toggle = (name: string) => Array.from(container.querySelectorAll('label')).find(label => label.textContent === name)!.querySelector<HTMLInputElement>('input')!;
   const autoSubmit = () => toggle('自动提交检查通过的候选');
   expect(autoSubmit().checked).toBe(false);
   expect(window.document.getElementById(autoSubmit().getAttribute('aria-describedby')!)?.textContent).toBe('只提交候选，仍需审批并核对启用和效果。');
   toggle('从获准的已发送内容学习').click(); await click('保存设置');
   await wait(() => saves.length === 1 && !button('保存设置').disabled);
-  expect(saves[0]).toEqual({ patch: JSON.stringify({ learningEnabled: false }), revision: 3 });
+  expect(saves[0]).toEqual({ patch: { learningEnabled: false }, revision: 3 });
   toggle('启用外部通知').click(); await click('保存设置'); await wait(() => saves.length === 2 && !button('保存设置').disabled);
-  expect(saves[1].revision).toBe(4); expect(JSON.parse(saves[1].patch)).toEqual({ notifyEnabled: true });
+  expect(saves[1].revision).toBe(4); expect(saves[1].patch).toEqual({ notifyEnabled: true });
   autoSubmit().click(); await click('保存设置'); await wait(() => saves.length === 3 && !button('保存设置').disabled);
-  expect(saves[2]).toEqual({ patch: JSON.stringify({ autoSubmit: true }), revision: 5 });
+  expect(saves[2]).toEqual({ patch: { autoSubmit: true }, revision: 5 });
   autoSubmit().click(); await wait(() => !autoSubmit().checked);
   await click('重新读取'); await wait(() => autoSubmit().checked);
   autoSubmit().click(); await click('保存设置'); await wait(() => saves.length === 4 && !button('保存设置').disabled);
-  expect(saves[3]).toEqual({ patch: JSON.stringify({ autoSubmit: false }), revision: 6 });
+  expect(saves[3]).toEqual({ patch: { autoSubmit: false }, revision: 6 });
   expect(autoSubmit().checked).toBe(false);
 });
 
@@ -295,7 +295,7 @@ test('a structured conflict releases the pending write and refresh allows a new 
   const writes: any[] = []; let fence = 7;
   await start(async (tool, args) => {
     if (tool === 'overview') return wireValue({ ...overview(), visibilityRevision: fence });
-    writes.push(JSON.parse(args.input));
+    writes.push(args);
     if (writes.length === 1) throw Object.assign(new Error('版本已变化'), { code: 'CONFLICT' });
     return wireValue({ outcome: 'applied', value: {} });
   });
@@ -313,7 +313,7 @@ test('project and session scope search and corrected understanding show the fres
     if (tool === 'overview') return wireValue(overview([item]));
     if (tool === 'context') { contexts.push(args); return wireValue({ understandings: [item] }); }
     if (tool === 'detail') return wireValue(item);
-    const payload = JSON.parse(args.input); writes.push(payload); item = { ...item, value: payload.value, revision: 2 };
+    const payload = args; writes.push(payload); item = { ...item, value: payload.value, revision: 2 };
     return wireValue({ outcome: 'applied', value: item });
   }, { view: 'understanding' });
   await wait(() => visible().includes(item.value)); fill('input[aria-label="项目范围"]', 'project-a'); fill('input[aria-label="会话范围"]', 'session-a');
@@ -330,7 +330,7 @@ test('natural pursuit supplement retains original goal and completion criteria',
     if (tool === 'overview') return wireValue(overview([item]));
     if (tool === 'detail') return wireValue(item);
     if (tool === 'context') return wireValue({ understandings: [] });
-    payload = JSON.parse(args.input); return wireValue({ outcome: 'applied', value: {} });
+    payload = args; return wireValue({ outcome: 'applied', value: {} });
   });
   await wait(() => visible().includes(item.goal)); await click(item.goal); await wait(() => buttons().some(b => b.textContent === '有帮助'));
   fill('textarea', '预算控制在 500 元以内'); await wait(() => !button('补充这件事').disabled); await click('补充这件事'); await wait(() => !!payload);
@@ -349,7 +349,7 @@ test('real temporary Core service accepts owner input, control and confirmed for
   const store = new CoreMindStore(directory), service = new CoreMindService(store);
   try {
     await start(async (tool, args) => {
-      const input = args.input ? JSON.parse(args.input) : undefined;
+      const input = args;
       switch (tool) {
         case 'overview': return wireValue(service.overview(args, owner));
         case 'delivery': return wireValue({ items: [], nextCursor: null });
@@ -404,7 +404,7 @@ test('two tabs and header settings separate tasks, preferences/memory and settin
 
 test('application feedback carries selected application, version and page with observable completion criteria',async()=>{
   const writes:any[]=[];
-  await start(async(tool,args)=>{if(tool==='overview')return wireValue({...overview(),applications:[{id:'chat-real',name:'chat',activeHash:'a'.repeat(40)}]});writes.push({tool,input:JSON.parse(args.input)});return wireValue({outcome:'applied',value:{}});});
+  await start(async(tool,args)=>{if(tool==='overview')return wireValue({...overview(),applications:[{id:'chat-real',name:'chat',activeHash:'a'.repeat(40)}]});writes.push({tool,input:args});return wireValue({outcome:'applied',value:{}});});
   await click('报告问题'); await wait(() => !!container.querySelector('.ui-sheet'));
   const select = container.querySelectorAll<HTMLElement>('.ui-sheet [role=combobox]')[1]!;
   select.click();
@@ -416,7 +416,7 @@ test('application feedback carries selected application, version and page with o
 
 test('user can reopen an unresolved completed improvement from its detail',async()=>{
   const writes:any[]=[];const item={...pursuit,status:'done'};
-  await start(async(tool,args)=>{if(tool==='overview')return wireValue(overview([item]));if(tool==='detail')return wireValue({...item,evidence:[],artifacts:[]});if(tool==='delivery')return wireValue({items:[],nextCursor:null});writes.push({tool,input:JSON.parse(args.input)});return wireValue({outcome:'applied',value:{}});});
+  await start(async(tool,args)=>{if(tool==='overview')return wireValue(overview([item]));if(tool==='detail')return wireValue({...item,evidence:[],artifacts:[]});if(tool==='delivery')return wireValue({items:[],nextCursor:null});writes.push({tool,input:args});return wireValue({outcome:'applied',value:{}});});
   await wait(()=>visible().includes(item.goal));await click(item.goal);await wait(()=>buttons().some(b=>b.textContent==='仍未解决，继续改进'));await click('仍未解决，继续改进');await wait(()=>writes.length===1);
   expect(writes[0]).toMatchObject({tool:'feedback',input:{targetKind:'pursuit',targetId:item.id,value:'restart',expectedRevision:item.revision}});
 });
@@ -485,6 +485,23 @@ test.each([
   expect(container.querySelector('.mind-detail')?.textContent).toContain(waitReason);
 });
 
+test('a recorded finding without an origin follow-up offers both decisions in Mind', async () => {
+  const item = { ...pursuit, goal: feedbackGoal, status: 'candidate', paused: true, waitReason: '发现问题，等待你决定是否跟进' };
+  await start(async tool => wireValue(tool === 'overview' ? overview([item]) : item));
+  await wait(() => !!container.querySelector('.mind-title-button'));
+  expect(container.querySelector('.decision-card h3')?.textContent).toBe(readableTitle);
+  expect(visible()).toContain('待你处理');
+  expect(button('开始跟进').disabled).toBe(false);
+  expect(button('不跟进').disabled).toBe(false);
+  await click(readableTitle);
+  await wait(() => !!container.querySelector('.mind-detail .mind-tag'));
+  for (const name of ['开始跟进', '不跟进']) {
+    const action = button(name);
+    expect(action.closest('.mind-detail')).not.toBeNull();
+    expect(action.disabled).toBe(false);
+  }
+});
+
 test('artifact titles retain their meaning and technical references can be expanded', async () => {
   const artifact = { id: 'artifact-001', ref: `doc:${'b'.repeat(64)}`, title: `应用列表改版 · ${'b'.repeat(64)}`, body: '已调整布局；等待你确认实际效果。', format: 'text' };
   const item = { ...pursuit, goal: feedbackGoal, artifactRefs: [artifact.ref] };
@@ -510,7 +527,7 @@ test('route-injected feedback context compacts target fields and avoids misattri
       ...overview(),
       applications: [{ id: 'mind-self', name: 'mind', activeHash: '1'.repeat(40) }, { id: 'chat-real', name: 'chat', activeHash: '2'.repeat(40) }],
     });
-    writes.push({ tool, input: JSON.parse(args.input) });
+    writes.push({ tool, input: args });
     return wireValue({ outcome: 'applied', value: {} });
   };
   await start(call, { moduleId: 'mind-self', title: 'Mind' });
@@ -544,7 +561,7 @@ test('proposed or fallback follow-up findings surface in decisions with one-clic
   await start(async (tool, args) => {
     if (tool === 'overview') return wireValue(overview([proposed]));
     if (tool === 'detail') return wireValue({ ...proposed, evidence: [], artifacts: [] });
-    writes.push({ tool, input: JSON.parse(args.input) });
+    writes.push({ tool, input: args });
     return wireValue({ outcome: 'applied', value: {} });
   });
   await wait(() => visible().includes('待你处理') && visible().includes('修复会话导出格式'));
@@ -559,8 +576,8 @@ test('run mode presets batch-apply scenario settings while keeping granular cont
   await start(async (tool, args) => {
     if (tool === 'overview') return wireValue(overview());
     if (tool === 'settings' && !args.patch) return wireValue(current);
-    saves.push(JSON.parse(args.patch));
-    current = { ...current, ...JSON.parse(args.patch), revision: current.revision + 1 };
+    saves.push(args.patch);
+    current = { ...current, ...args.patch, revision: current.revision + 1 };
     return wireValue({ outcome: 'applied', value: current });
   }, { view: 'settings' });
   await wait(() => visible().includes('运行模式') && visible().includes('日常助手'));

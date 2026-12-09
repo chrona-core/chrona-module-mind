@@ -69,22 +69,6 @@ test('each exact version enforces its declared lastAt field and keeps the payloa
   ]);
 }));
 
-test('legacy input is still accepted for other applications and unknown QQ versions cannot bypass validation', fixture(({ store, mind }) => {
-  const legacy = { eventId: 'prior', outcome: 'failed', operation: 'legacy operation' };
-  const legacyInput = JSON.stringify(legacy);
-  expect(mind.receive(qq, legacyInput)).toEqual({ error: { code: 'unavailable', message: 'missing_inventory' } });
-  mind.register(qq.moduleId, qq.hash, inventory);
-  expect(mind.receive(qq, legacyInput)).toEqual({ error: { code: 'invalid', message: 'invalid_fields' } });
-  expect(mind.receive({ ...qq, hash: 'unknown' }, legacyInput)).toEqual({ error: { code: 'unavailable', message: 'missing_inventory' } });
-  expect(store.read().evidence).toEqual([]);
-
-  const other = { ...qq, moduleId: 'other-id', module: 'other' };
-  expect(mind.receive(other, legacy)).toMatchObject({ error: { message: 'invalid_fields' } });
-  expect(mind.receive(other, legacyInput)).toEqual({ accepted: true, eventId: legacy.eventId });
-  expect(store.read().evidence).toHaveLength(1);
-  expect(mind.view().observedFailures).toEqual([]);
-}));
-
 test('rejections are bounded by module and reason; replay preserves the original receipt', fixture(({ store, mind }) => {
   const point = inventory.points[0]!;
   const timestamp = new Date(first).toISOString();
@@ -104,7 +88,7 @@ test('rejections are bounded by module and reason; replay preserves the original
   expect(store.read().evidence.filter(e => e.content?.text?.includes('Application observation intake rule'))).toHaveLength(2);
   expect(JSON.stringify(store.read())).not.toContain('private-test-marker');
   const other = { ...qq, moduleId: 'other-id', module: 'other' };
-  expect(mind.receive(other, JSON.stringify({ ...legacy, detail: 'token:legacy-test-value' }))).toMatchObject({ accepted: true });
+  expect(mind.receive(other, JSON.stringify(report))).toMatchObject({ error: { message: 'invalid_fields' } });
   expect(mind.view().observedFailures).toHaveLength(1);
   mind.register(other.moduleId, other.hash, inventory);
   expect(mind.receive(other, report)).toMatchObject({ accepted: true });
@@ -128,7 +112,6 @@ test('forbidden QQ data never appears in evidence, receipts or Mind diagnostics'
       mind.receive(qq, `{"page":"${page}`),
     ];
     expect(receipts).toEqual(Array.from({ length: 3 }, () => ({ error: { code: 'invalid', message: 'invalid_fields' } })));
-    expect(diagnostic).toHaveBeenCalledWith(JSON.stringify({ component: 'mind', event: 'observation_parse_failed', reason: 'invalid_json' }));
     const evidence = store.read().evidence;
     expect(evidence).toHaveLength(1);
     expect(JSON.parse(evidence[0]!.content!.text!)).toMatchObject({ operation: 'Application observation intake rule', detail: 'invalid_fields' });

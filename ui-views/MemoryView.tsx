@@ -50,7 +50,7 @@ export function MemoryView({ rememberOpen, onRemember, search, query, setQuery, 
                 <Empty>{t(hasScopeOrQuery ? '没有匹配的偏好或记忆。' : 'Mind 还没有记录你的偏好。你可以直接点击“添加偏好”，例如“回复尽量简短”或“报告用中文”。')}</Empty>
             </div>}
 
-            {understandings.length > 0 && <ul className="ui-item-list">
+            {understandings.length > 0 && <ul className="ui-item-list mind-memory-list">
                 {understandings.map(item => {
                     const scopeLabel = item.scope?.projectId
                         ? t('适用范围：项目 {0}', item.scope.projectId)

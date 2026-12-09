@@ -16,7 +16,7 @@ export type MindContext = {
     navigate: (path: string, replace?: boolean) => void;
     call: (tool: string, args: Data) => Promise<unknown>;
 };
-export const editableSettings = ['enabled', 'learningEnabled', 'notifyEnabled', 'autoSubmit', 'followUpEnabled', 'followUpHours', 'followUpTimeout', 'timezone', 'quietStart', 'quietEnd', 'dailyRunLimit', 'dailyOpportunityLimit', 'dailyNotificationLimit', 'mainProviderId', 'mainModel'];
+export const editableSettings = ['enabled', 'learningEnabled', 'notifyEnabled', 'autoSubmit', 'followUpEnabled', 'followUpHours', 'followUpTimeout', 'timezone', 'quietStart', 'quietEnd', 'dailyNotificationLimit', 'mainProviderId', 'mainModel'];
 export const object = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
 export const list = (v: unknown): Data[] => Array.isArray(v) ? v.filter(object) : [];
 export const text = (v: unknown, fallback = ''): string => typeof v === 'string' ? v : fallback;
@@ -78,7 +78,7 @@ export function userActionableWait(item: Data): boolean {
     if (closed(item) || complete(item)) return false;
     if (userWait(item)) return true;
     const reason = text(item.waitReason);
-    return item.followUp?.phase === 'proposed' || /可在 Mind (?:决定|直接决定)|请在 Mind 决定/.test(reason);
+    return item.followUp?.phase === 'proposed' || reason === '发现问题，等待你决定是否跟进' || /可在 Mind (?:决定|直接决定)|请在 Mind 决定/.test(reason);
 }
 export const userWait = (item: Data) => !closed(item) && !complete(item) && !item.paused && (
     ['waiting-user', 'waiting_user'].includes(item.status) || item.needsDecision === true ||

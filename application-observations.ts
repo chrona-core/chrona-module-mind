@@ -73,22 +73,9 @@ export class ApplicationObservations {
     return this.inventories.get(moduleId)?.hash !== hash;
   }
 
-  receive(caller: Caller, input: unknown, structuredTransport = typeof input !== 'string') {
-    let value: unknown = input;
-    try {
-      if (!structuredTransport && typeof input === 'string') value = JSON.parse(input);
-    } catch (error) {
-      console.error(JSON.stringify({ component: 'mind', event: 'observation_parse_failed', reason: error instanceof SyntaxError ? 'invalid_json' : 'failed' }));
-      value = undefined;
-    }
-    const object = value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+  receive(caller: Caller, input: unknown) {
     const declared = this.inventories.get(caller.moduleId);
     const current = declared?.hash === caller.hash ? declared : undefined;
-    const structured = object && ['pointId', 'count', 'firstAt', 'lastAt'].some(key => Object.hasOwn(object, key));
-    // The exact-version inventory route cannot distinguish legacy QQ from a failed inventory lookup.
-    if (!structuredTransport && object && !structured && !current && caller.module !== 'qq') {
-      return ingestApplicationOperation(this.store, this.service, caller, value);
-    }
     const time = this.clock(), at = new Date(time).toISOString(), window = Math.floor(time / this.limits.windowMs);
     const reject = (reason: Reason, retryable = false) => {
       for (const [id, stats] of this.rejections) if (stats.window !== window) this.rejections.delete(id);
@@ -111,9 +98,7 @@ export class ApplicationObservations {
       }
       return { error: { code: retryable ? 'unavailable' : 'invalid', message: reason } };
     };
-    if (!object || !structuredTransport && (structured || current)) return reject('invalid_fields');
-    if (!structuredTransport) return reject('missing_inventory', true);
-    const parsed = reportSchema.safeParse(value);
+    const parsed = reportSchema.safeParse(input);
     if (!parsed.success) return reject('invalid_fields');
     if (!current) return reject('missing_inventory', true);
     const point = current.inventory.points.find(p => p.id === parsed.data.pointId);

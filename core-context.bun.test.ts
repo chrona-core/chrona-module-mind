@@ -54,7 +54,7 @@ const unrelated = ["编辑器使用深色主题", "旅行优先乘坐高铁", "�
 function distract(remember: ReturnType<typeof setup>["remember"]) { unrelated.forEach(value => remember(value)); }
 function ids(context: ContextResult) { return [...context.understandings, ...context.pursuits].map(item => item.id); }
 
-test("original conversation sees its durable blocker without Notify, unrelated goals or withdrawn evidence", () => {
+test("[MIND-003] original conversation sees its durable blocker without Notify, unrelated goals or withdrawn evidence", () => {
   const { service, store, pursue, visibility } = setup();
   const first = pursue("交付应用中心", "请完成应用中心并给出候选回执" + "x".repeat(16_000));
   pursue("其他会话的私人目标", "unrelated-private-marker");
@@ -70,6 +70,21 @@ test("original conversation sees its durable blocker without Notify, unrelated g
   expect(service.conversationUpdates("chat","another-root",owner,{epoch:"one",scopeRevision:1}).items).toEqual([]);
   service.forget({actionKey:"withdraw-original",expectedVisibilityRevision:visibility(),target:{kind:"evidence",id:first.evidenceRefs[0]!}},owner);
   expect(service.conversationUpdates("chat",root,owner,{epoch:"one",scopeRevision:1}).items).toEqual([]);
+});
+
+test("[MIND-004] turn hook contributes only relevant, supported references for the authorized conversation", () => {
+  const { store, remember, service, visibility } = setup();
+  const relevant = remember("Archive receipts offline using SQLite", { source: "Always keep receipts in a local SQLite database." });
+  distract(remember);
+  remember("Archive receipts using an external server", { scope: { sessionId: "another-session" }, source: "Different project." });
+  remember("Archive receipts with automatic deletion", { inferred: true });
+  const references = (query: string) => store.inspect(tx => tx.turnReferences("session", "chat", query, { epoch: "one", scopeRevision: 1 }));
+  expect(references("How should I archive receipts this month?")).toEqual([relevant.value]);
+  expect(references("What is the weather today?")).toEqual([]);
+  expect(references(relevant.value)).toEqual([]);
+  expect(store.inspect(tx => tx.turnReferences("session", "chat", "How should I archive receipts this month?", { epoch: "one", scopeRevision: 2 }))).toEqual([]);
+  service.forget({ actionKey: "withdraw-hook", expectedVisibilityRevision: visibility(), target: { kind: "evidence", id: relevant.supportingRefs[0]! } }, owner);
+  expect(references("How should I archive receipts this month?")).toEqual([]);
 });
 
 describe("bounded local Mind context recall", () => {

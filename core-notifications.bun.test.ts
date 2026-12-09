@@ -20,9 +20,18 @@ function setup() {
   const service = new CoreMindService(store, { now: () => now });
   const calls: Array<{ target: unknown; args: Record<string, unknown>; key?: string }> = [];
   const receipts = new Map<string, string>();
+  const statusCalls: Array<{ target: unknown; args: Record<string, unknown> }> = [];
+  const statuses = new Map<string, string>();
+  let failStatus = false;
   let loseReply = false;
   let hook: (() => void) | undefined;
   const call: CoreCall = async (target, args, options) => {
+    if (typeof target !== "string" && target.tool === "receipt-status") {
+      statusCalls.push({ target, args });
+      if (failStatus) throw Object.assign(new Error("Tool unavailable"), { code: "not_found" });
+      const id = receipts.get(String(args.key));
+      return { id, status: statuses.get(String(id)) ?? "queued", sentAt: null, lastError: null };
+    }
     calls.push({ target, args, key: options?.key }); hook?.();
     const key = args.key as string, duplicate = receipts.has(key);
     if (!duplicate) receipts.set(key, `receipt-${receipts.size}`);
@@ -42,7 +51,8 @@ function setup() {
     const c = service.progress({ actionKey: `progress-${key}`, expectedVisibilityRevision: visibility, expectedRevision: claimed.revision, pursuitId: p.id, summary: `private summary ${key}`, artifactRefs: [`artifact:${key}`], originalReceiptRef: `effect:${key}`, evidenceRefs: p.evidenceRefs, desiredStatus: "done" }, access).value!;
     return service.applyProgress({ actionKey: `apply-${key}`, expectedVisibilityRevision: visibility, expectedRevision: claimed.revision, candidateId: c.id, verified: { candidateReceipt: c.receipt, runRef: c.runRef, originalReceiptRef: c.originalReceiptRef, artifactRefs: c.artifactRefs, method: "opened actual test artifact", criteriaSatisfied: true, executionTerminal: true } }, runtime).value!.pursuit;
   }
-  return { directory, store, service, calls, receipts, result, settings,
+  return { directory, store, service, calls, receipts, statusCalls, statuses, result, settings,
+    failStatus(v: boolean) { failStatus = v; },
     get adapter() { return adapter; }, setNow(v: string) { now = v; },
     lose(v: boolean) { loseReply = v; }, hook(f: () => void) { hook = f; },
     async reopen(resolve: () => string | undefined | Promise<string | undefined> = () => "changed-directory-id") { await adapter.close(); adapter = new CoreNotifications(store, call, resolve); return adapter; } };
@@ -167,6 +177,27 @@ describe("Mind bounded notification adapter", () => {
     expect(f.calls[0]?.target).toEqual({ moduleId: "notify-id", tool: "send" });
     expect(f.calls[0]?.args.responds).toBe(false); expect(f.calls[0]?.args.urgent).toBe(false);
     await f.adapter.sync("2026-11-14T12:00:00Z"); expect(f.calls).toHaveLength(1);
+  });
+
+  test.each(["sent", "failed"])("[MIND-024] writes back a queued receipt as %s across restarts", async status => {
+    const f = setup(); f.settings({ notifyEnabled: true }); f.result("writeback");
+    const queued = (await f.adapter.sync(noon)).receipts[0]!;
+    expect(queued.notifyStatus).toBe("queued");
+    f.failStatus(true);
+    expect((await f.adapter.sync(noon)).receipts[0]).toEqual(queued);
+    f.failStatus(false);
+    f.statuses.set(queued.receiptId, status);
+    await f.reopen();
+    f.settings({ notifyEnabled: false });
+    const updated = { ...queued, notifyStatus: status };
+    expect((await f.adapter.sync("2026-11-13T23:00:00Z")).receipts).toEqual([updated]);
+    expect(f.statusCalls).toEqual(Array.from({ length: 2 }, () => ({
+      target: { moduleId: "actual-notify-module-id", tool: "receipt-status" }, args: { key: queued.key, id: queued.receiptId },
+    })));
+    expect(f.calls).toHaveLength(1);
+    await f.reopen();
+    expect((await f.adapter.sync(noon)).receipts).toEqual([updated]);
+    expect(f.statusCalls).toHaveLength(2);
   });
 
   test("five immediate and one substantive digest per local day survives restart; overflow stays visible", async () => {

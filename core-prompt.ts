@@ -20,7 +20,7 @@ export function mindPromptCapabilities(directory:Directory,selected:Target[]){
   module.tools.push({name:target.tool});
  }
  return {capturedAt:directory.capturedAt,readiness:directory.readiness,modules:[...modules.values()],system,
-  discovery:'Use the provider tool list or tool_search to find tools available in this Run. Filter modules.list by application name for its ID, use modules.describe for application metadata, and modules.health for readiness. Application reads still require reviewed adapters via mind.applications and mind.action.'};
+  discovery:'Use the provider tool list or tool_search to find tools available in this Run. Find an application ID with modules.list({name: applicationName}). Use mind.applications({operation: "tools", moduleId}) for the active version’s declared read-only tool contracts from Kernel modules.tools. Use the returned parameter schema to request a read via mind.action with target=application-read. modules.describe provides application metadata and optional passive observation points. Use modules.health for readiness.'};
 }
 
 /** Reuse owner-recorded outcomes without repeating the prepare payload or losing original material/receipt identities. */

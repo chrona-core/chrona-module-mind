@@ -30,7 +30,7 @@ function fixture(){
   if(target==='modules.receipt'){state.queries.push('receiptId'in args?{receiptId:args.receiptId}:{admissionId:args.admissionId,requestKey:args.key});return structuredClone(receipt);}
   if(target==='modules.list'){state.directory?.();return {items:[{id:author.moduleId,name:'author',status:'active',activeHash:author.hash}],nextCursor:null};}
   if(typeof target==='object'&&target.moduleId===author.moduleId){
-   if(target.tool==='submit'){state.submits++;if(state.lost)throw Error('original reply lost');return structuredClone(receipt);}
+   if(target.tool==='submit-admitted'){state.submits++;if(state.lost)throw Error('original reply lost');return structuredClone(receipt);}
    if(target.tool==='receipt'){state.queries.push(args.input);return structuredClone(receipt);}
   }throw Error('Unexpected gateway call');
  };

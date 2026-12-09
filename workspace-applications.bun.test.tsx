@@ -51,7 +51,7 @@ async function start(applications: (input: Record<string, any>) => unknown | Pro
         if (tool === 'overview') return wireValue({ items: [], visibilityRevision: 7, settings: { learningEnabled: true } });
         if (tool === 'settings') return wireValue({ revision: 1, enabled:true, learningEnabled:true, notifyEnabled:false, autoSubmit:false, timezone:'UTC', quietStart:'23:00', quietEnd:'08:00' });
         if (tool === 'context') return wireValue({ understandings: [] });
-        if (tool === 'applications') return applications(JSON.parse(args.input));
+        if (tool === 'applications') return applications(args);
         throw Error('Unexpected tool: ' + tool);
     };
     lifecycle = mount(container, { call, props: { view: 'settings' } });
@@ -60,7 +60,7 @@ async function start(applications: (input: Record<string, any>) => unknown | Pro
     await wait(() => calls.some(c => c.tool === 'applications'));
     return calls;
 }
-const mutations = (calls: CallRecord[]) => calls.filter(c => c.tool === 'applications' && JSON.parse(c.args.input as string).operation !== 'list');
+const mutations = (calls: CallRecord[]) => calls.filter(c => c.tool === 'applications' && c.args.operation !== 'list');
 beforeAll(async () => {
     for (const key of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'Element', 'Node', 'navigator', 'Event', 'MouseEvent', 'KeyboardEvent', 'history', 'location', 'ResizeObserver', 'IntersectionObserver', 'requestAnimationFrame', 'cancelAnimationFrame', 'Document', 'HTMLButtonElement', 'HTMLSelectElement', 'PointerEvent', 'ShadowRoot', 'HTMLFormElement', 'CSS']) {
         previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
@@ -80,7 +80,7 @@ afterAll(async () => {
 test('Connections reads the actual array envelope and shows exact targets with owner-only revocation', async () => {
     const calls = await start(() => wireValue([builtin, adapter]));
     await wait(() => visible().includes(adapter.id));
-    expect(calls.find(c => c.tool === 'applications')).toEqual({ tool: 'applications', args: { input: JSON.stringify({ operation: 'list' }) } });
+    expect(calls.find(c => c.tool === 'applications')).toEqual({ tool: 'applications', args: { operation: 'list' } });
     expect(visible()).toContain(grant.activeHash); expect(visible()).toContain(grant.moduleId);
     expect(visible()).toContain('内置已审阅读取'); expect(visible()).toContain('模型不能授予权限');
     expect(buttons().filter(b => b.textContent === '撤销此读取')).toHaveLength(1);
@@ -109,7 +109,7 @@ test('grant waits for source review confirmation and sends only the exact review
     expect(review.textContent).toContain(grant.activeHash); expect(review.textContent).toContain('"limit": 3');
     await confirmReview(); await click('确认允许读取');
     await wait(() => visible().includes('已允许这项经过审阅的应用读取。') && visible().includes(adapter.id));
-    expect(mutations(calls)).toEqual([{ tool: 'applications', args: { input: JSON.stringify({ operation: 'grant', ...grant }) } }]);
+    expect(mutations(calls)).toEqual([{ tool: 'applications', args: { operation: 'grant', ...grant } }]);
     expect(container.querySelector('[aria-label="确认应用读取变更"]')).toBeNull();
 });
 
@@ -121,7 +121,7 @@ test('revoke reviews the exact adapter identity and refreshes the actual list', 
     expect(button('确认撤销读取').disabled).toBe(true); expect(mutations(calls)).toEqual([]);
     await confirmReview(); await click('确认撤销读取');
     await wait(() => visible().includes('已撤销这项应用读取。') && !visible().includes(adapter.id));
-    expect(mutations(calls)).toEqual([{ tool: 'applications', args: { input: JSON.stringify({ operation: 'revoke', adapterId: adapter.id }) } }]);
+    expect(mutations(calls)).toEqual([{ tool: 'applications', args: { operation: 'revoke', adapterId: adapter.id } }]);
     expect(visible()).toContain(builtin.description);
 });
 
@@ -181,7 +181,7 @@ test('lost revoke reply retries the same adapter ID and rejects a reply for anot
     await click('重试原请求'); expect(visible()).not.toContain('已撤销这项应用读取。');
     await click('重试原请求'); await wait(() => visible().includes('已撤销这项应用读取。'));
     const writes = mutations(calls); expect(writes).toHaveLength(3);
-    for (const mutation of writes) expect(mutation).toEqual({ tool: 'applications', args: { input: JSON.stringify({ operation: 'revoke', adapterId: adapter.id }) } });
+    for (const mutation of writes) expect(mutation).toEqual({ tool: 'applications', args: { operation: 'revoke', adapterId: adapter.id } });
 });
 
 test('structured owner rejection does not claim success or send authority claims', async () => {
@@ -189,7 +189,7 @@ test('structured owner rejection does not claim success or send authority claims
     await wait(() => !button('重新读取应用列表').disabled); await draft(); await confirmReview(); await click('确认允许读取');
     await wait(() => visible().includes('仅所有者可以配置'));
     expect(visible()).not.toContain('上一请求的结果尚不确定'); expect(visible()).not.toContain('已允许这项经过审阅的应用读取。');
-    expect(JSON.parse(mutations(calls)[0].args.input as string)).toEqual({ operation: 'grant', ...grant });
+    expect(mutations(calls)[0].args).toEqual({ operation: 'grant', ...grant });
     expect(button('返回修改').disabled).toBe(false);
 });
 

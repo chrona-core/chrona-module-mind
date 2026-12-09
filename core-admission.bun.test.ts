@@ -32,7 +32,7 @@ function fixture() {
   };
   const admission = new CoreAdmission(store, call, () => identity, (operation, input, supplied) => {
     state.apply.push({ operation, input, access: supplied });
-  }, { hasActiveRun: () => false });
+  });
   const finish = async (input: AdmissionVerdictInput) => {
     const verdict = admission.verdict(input, { ...identity, runId: 'verifier-run' });
     state.items = [{ kind: 'tool-result', payload: { type: 'tool-result', value: {
@@ -181,4 +181,30 @@ test('a restored legacy oversized request becomes visibly failed and cannot jam 
     f.admission.enqueue('remember',{actionKey:'later-valid',expectedVisibilityRevision:0,expectedRevision:0,kind:'preference',value:'Short candidate',scope:{},explicitness:'inferred',supportingRefs:['evidence-1']},access,now);
     await f.admission.tick(now);expect(f.state.runCalls).toBe(1);
   } finally {f.cleanup();}
+});
+
+
+test('[MIND-010] a pursuit verifier sees later Chat turns and cannot apply after the conversation changes', async () => {
+  const f = fixture();
+  try {
+    const source = { ...evidence, sourceIdentity: 'chat', sourceKind: 'chat' as const };
+    const append = (id: string, text: string) => f.store.update(tx => tx.put('evidence', { ...source, id, eventId: id, actor: 'assistant',
+      object: { ...source.object, id }, kind: 'result', content: { text, truncated: false } }));
+    f.store.update(tx => {
+      tx.put('evidence', source);
+      tx.put('checkpoint', { id: 'chat', sourceIdentity: 'chat', epoch: '1', scopeRevision: 0, revision: 1,
+        coverage: { complete: true }, capturedAt: now, cursor: '1' });
+    });
+    append('later', 'I found the Chrona configuration for that export.');
+    const receipt = f.admission.enqueue('pursue', { actionKey: 'later-chat', expectedVisibilityRevision: 0, expectedRevision: 0,
+      semanticKey: 'candidate', goal: 'Investigate Chrona export', completionCriteria: ['Export works'], scope: {}, reason: 'improvement',
+      evidenceRefs: [source.id] }, access, now);
+    await f.admission.tick(now);
+    const data = JSON.parse(f.state.prompt.split('\nCandidate data: ')[1]!);
+    expect(data.laterConversation.map((item: Evidence) => item.id)).toEqual(['later']);
+    append('resolved', 'The user confirmed the export now works.');
+    expect(f.admission.cleanupWithdrawn().deferred).toBe(0);
+    expect(f.admission.view(receipt.requestId).status).toBe('invalidated');
+    expect(f.state.apply).toEqual([]);
+  } finally { f.cleanup(); }
 });

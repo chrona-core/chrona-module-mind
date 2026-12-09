@@ -101,17 +101,17 @@ class Harness {
     const evidence = this.ingest('Please prepare a train itinerary arriving before noon. The published timetable says depart 09:00 and arrive 11:30. Remember that I prefer trains.');
     await this.runtime.tick(true);
     const understand = this.gateway.runs()[0];
-    expect(understand.args.tools as Target[]).toContainEqual({ moduleId: identity.moduleId, tool: 'remember' });
-    expect(understand.args.tools as Target[]).not.toContainEqual({ moduleId: identity.moduleId, tool: 'action' });
+    expect(understand.args.tools as Target[]).toContainEqual({ moduleId: identity.moduleId, tool: 'remember', direct: true });
+    expect(understand.args.tools as Target[]).not.toContainEqual(expect.objectContaining({ moduleId: identity.moduleId, tool: 'action' }));
     const access = this.workerAccess();
     expect(access.execution?.runRef).toBe(understand.runId);
     const remembered = this.runtime.admission.enqueue('remember', { actionKey: 'request:preference', expectedRevision: 0, expectedVisibilityRevision: this.store.read().visibilityRevision,
-      kind: 'preference', value: 'Prefers trains', scope, explicitness: 'explicit', supportingRefs: [evidence] }, access);
+      kind: 'preference', value: 'Prefers trains', scope, explicitness: 'explicit', supportingRefs: [evidence] }, access, this.now);
     this.gateway.result(understand.runId, 'remember', remembered);
     // Both candidates cite the original source; pending memory is not an active understanding dependency.
     const pursued = this.runtime.admission.enqueue('pursue', { actionKey: 'request:itinerary', expectedRevision: 0, expectedVisibilityRevision: this.store.read().visibilityRevision,
       semanticKey: 'train-before-noon', goal: 'Prepare a useful train itinerary arriving before noon', completionCriteria: [criterion], scope,
-      reason: 'explicit-goal', evidenceRefs: [evidence] }, access);
+      reason: 'explicit-goal', evidenceRefs: [evidence] }, access, new Date(Date.parse(this.now) + 1).toISOString());
     this.gateway.result(understand.runId, 'pursue', pursued);
     expect(this.store.read().understandings).toEqual([]); expect(this.store.read().pursuits).toEqual([]);
     await this.runtime.tick(true);
@@ -324,6 +324,81 @@ test('ordinary conversation settles a durable no-op watermark without creating u
   } finally { f.cleanup(); }
 });
 
+test('[MIND-046] Chat waits 20 minutes from the latest turn, includes its resolution and ignores a 24-hour backlog', async () => {
+  const f = new Harness();
+  try {
+    const at = (ms: number) => new Date(Date.parse(f.now) + ms).toISOString();
+    const event = (id: string, rootId: string, cursor: string, text: string, occurredAt: string,
+      actor: 'user' | 'assistant' | 'application' = 'user'): IngestBatch['events'][number] => ({
+      id, eventId: id, cursor, sourceKind: 'chat', object: { kind: actor === 'application' ? 'execution' : 'message', id, revision: 1 },
+      kind: actor === 'application' ? 'operation' : actor === 'assistant' ? 'result' : 'message', actor,
+      scope: {}, origin: { rootId }, occurredAt, receivedAt: f.now, scopeRevision: 1, content: { text, truncated: false },
+    });
+    const ended = JSON.stringify({ foregroundActive: false, pendingCommand: false, terminalConfirmed: true });
+    const ingest = (events: IngestBatch['events']) => f.service.ingest({ sourceIdentity: 'chat-source', epoch: 'epoch-1',
+      expectedCheckpointRevision: f.store.read().checkpoints[0]?.revision ?? 0, nextCursor: events.at(-1)!.cursor,
+      scopeRevision: 1, capturedAt: f.now, coverage: { complete: true }, events }, RUNTIME_ACCESS);
+    ingest([event('old', 'old-chat', '1', 'A still unresolved request from before the outage', at(-86_400_001)),
+      event('old-end', 'old-chat', '2', ended, at(-86_400_001), 'application')]);
+    await f.runtime.tick(true);
+    expect(f.gateway.runs()).toEqual([]);
+
+    ingest([event('request', 'recent-chat', '3', 'Chrona exports empty receipts', f.now),
+      event('first-end', 'recent-chat', '4', ended, f.now, 'application')]);
+    f.advance(19 * 60_000);
+    ingest([event('fixed', 'recent-chat', '5', 'The export now includes every receipt. This is resolved.', f.now, 'assistant'),
+      event('second-end', 'recent-chat', '6', ended, f.now, 'application')]);
+    f.advance(20 * 60_000 - 1);
+    await f.runtime.tick(true);
+    expect(f.gateway.runs()).toEqual([]);
+    f.restart(); f.advance(1);
+    await f.runtime.tick(true);
+    const [run] = f.gateway.runs();
+    const data = JSON.parse(String(run.args.prompt).split('Context/data:\n')[1]!);
+    expect(data.evidence.map((item: { eventId: string }) => item.eventId)).toEqual(['request', 'fixed']);
+    f.gateway.finish(run.runId); await f.runtime.tick(true);
+    expect(f.store.read().pursuits).toEqual([]);
+    expect(f.gateway.runs()).toHaveLength(1);
+  } finally { f.cleanup(); }
+});
+
+test('understand sends each conversation turn once as new evidence and keeps supporting context references', async () => {
+  const f = new Harness(); try {
+    const firstUser = f.ingest('Please remember that I prefer trains.');
+    const original = f.store.read().evidence.find(e => e.id === firstUser)!;
+    const firstReply = { ...original, id: 'first-reply', eventId: 'first-reply', actor: 'assistant' as const, kind: 'result' as const,
+      object: { ...original.object, id: 'first-reply' }, content: { text: 'I will remember your preference.', truncated: false } };
+    const firstOperation = { ...original, id: 'first-operation', eventId: 'first-operation', actor: 'application' as const, kind: 'operation' as const,
+      object: { kind: 'operation' as const, id: 'first-operation', revision: 1 } };
+    f.store.update(tx => { tx.put('evidence', firstReply); tx.put('evidence', firstOperation); });
+    const memory = f.service.remember({ actionKey: 'train-preference', expectedRevision: 0,
+      expectedVisibilityRevision: f.store.read().visibilityRevision, kind: 'preference', value: 'Prefers trains', scope,
+      explicitness: 'explicit', supportingRefs: [firstUser] }, owner).value!;
+    const promptData = (run: Run) => JSON.parse(String(run.args.prompt).split('Context/data:\n')[1]) as {
+      evidence: { id: string }[]; context: { evidence: { id: string }[]; understandings: { id: string }[] };
+    };
+    await f.runtime.tick(true);
+    const first = f.gateway.runs()[0];
+    const data = promptData(first);
+    expect(data.evidence.map(e => e.id).sort()).toEqual([firstUser, firstReply.id, firstOperation.id].sort());
+    expect(data.context.understandings.map(u => u.id)).toContain(memory.id);
+    expect(data.context.evidence).toEqual([]);
+    expect(f.runtime.journal.outstanding()?.contextRefs?.evidence).toContain(firstUser);
+    f.gateway.finish(first.runId); await f.runtime.tick(true); f.restart();
+
+    const secondUser = { ...original, id: 'second-user', eventId: 'second-user', object: { ...original.object, id: 'second-user' },
+      content: { text: 'What time does the train leave?', truncated: false } };
+    const secondReply = { ...firstReply, id: 'second-reply', eventId: 'second-reply', object: { ...firstReply.object, id: 'second-reply' },
+      content: { text: 'The train leaves at 09:00.', truncated: false } };
+    f.store.update(tx => { tx.put('evidence', secondUser); tx.put('evidence', secondReply); });
+    await f.runtime.tick(true);
+    expect(f.gateway.runs()).toHaveLength(2);
+    const next = promptData(f.gateway.runs()[1]);
+    expect(next.evidence.map(e => e.id)).toEqual([secondUser.id, secondReply.id]);
+    expect(next.context.evidence.map(e => e.id)).toEqual([firstUser]);
+  } finally { f.cleanup(); }
+});
+
 test('overlapping conversations retain evidence deferred until their foreground ends, including after restart', async () => {
   const f = new Harness(); try {
     f.ingest('A completed ordinary question');
@@ -470,6 +545,9 @@ for (const completed of [false, true]) test(`background understanding sees autho
   const f = new Harness();
   try {
     const evidence = f.ingest('For the earlier trip, only count paid tickets and list pending tickets separately.');
+    await f.runtime.tick(true);
+    f.gateway.finish(f.gateway.runs()[0].runId);
+    await f.runtime.tick(true);
     const understanding = f.service.remember({ actionKey: 'scoped-policy', expectedRevision: 0,
       expectedVisibilityRevision: f.store.read().visibilityRevision, kind: 'preference', value: 'Only paid tickets count; pending tickets are separate',
       scope, explicitness: 'explicit', supportingRefs: [evidence] }, owner).value!;

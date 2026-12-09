@@ -49,6 +49,13 @@
 .mind-evidence footer + button { margin-block-start: 8px; }
 .mind-back { display: inline-flex; align-items: center; gap: 6px; }
 @media (max-width: 767px) {
+  .mind-memory-list .ui-item-row { grid-template-columns: minmax(0, 1fr); }
+  .mind-memory-list .ui-item-trailing { flex-wrap: wrap; }
+  .mind-memory-list .ui-item-title {
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+    white-space: normal; overflow-wrap: anywhere;
+  }
+  .mind-memory-list .ui-item-subtitle { white-space: normal; overflow-wrap: anywhere; }
   .mind-presets { grid-template-columns: minmax(0, 1fr); }
   .mind-workspace .renderer-workspace.sidebar-closed { grid-template-rows: 0 minmax(0, 1fr); }
   .mind-workspace .workspace-toolbar { display: none; }

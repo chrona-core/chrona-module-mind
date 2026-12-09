@@ -28,14 +28,14 @@ export class CoreActions {
   if(!(this.db.query('PRAGMA table_info(application_reads)').all() as {name:string}[]).some(c=>c.name==='goal_digest'))this.db.exec('ALTER TABLE application_reads ADD COLUMN goal_digest TEXT;');
  }
  create(input:GuardActionInput&{document:{title:string;body:string;format?:'markdown'|'text'}},access:CoreAccess){
-  if(input.target!=='document')throw Error('Only local document creation is available through this effect adapter');
-  const d=input.document;if(!d||typeof d.title!=='string'||typeof d.body!=='string'||!d.body.trim()||d.body.length>150000||d.title.length>200)throw Error('A bounded, nonempty local document is required');
+  if(input.target!=='document')throw new CoreError('INVALID_INPUT','Only local document creation is available through this effect adapter');
+  const d=input.document;if(!d||typeof d.title!=='string'||typeof d.body!=='string'||!d.body.trim()||d.body.length>150000||d.title.length>200)throw new CoreError('INVALID_INPUT','A bounded, nonempty local document is required');
   // Core guard atomically checks current responsibility, pursuit revision and visibility, including replays.
   const guard={...input,arguments:{title:d.title,body:d.body,format:d.format??'markdown'}};
   this.service.guardAction(guard,access);
   const document = this.db.transaction(()=>{
    const signature=digest(JSON.stringify(guard.arguments));const prior=this.db.query('SELECT input_digest,json FROM documents WHERE action_key=?').get(input.actionKey) as {input_digest:string;json:string}|null;
-   if(prior){if(prior.input_digest!==signature)throw Error('Same action key cannot change document');return JSON.parse(prior.json) as DocumentArtifact;}
+   if(prior){if(prior.input_digest!==signature)throw new CoreError('CONFLICT','Same action key cannot change document');return JSON.parse(prior.json) as DocumentArtifact;}
    const document:DocumentArtifact={ref:`mind-document:${digest(input.actionKey)}`,digest:digest(d.body),title:d.title,body:d.body,format:d.format??'markdown',pursuitId:input.pursuitId,visibilityRevision:input.expectedVisibilityRevision,createdAt:new Date().toISOString()};
    this.db.query('INSERT INTO documents(ref,action_key,input_digest,json) VALUES(?,?,?,?)').run(document.ref,input.actionKey,signature,JSON.stringify(document));return document;
   }).immediate();
@@ -102,7 +102,13 @@ export class CoreActions {
  }
  read(ref:string,access:CoreAccess={subject:'mind:artifact-reader',role:'runtime',scopes:[{}]},options:{full?:boolean}={}){
   if(ref.startsWith('mind-application:'))return this.readApplication(ref,access,options.full===true);
-  const r=this.db.query('SELECT json FROM documents WHERE ref=?').get(ref) as {json:string}|null;if(!r)throw Error('Document not found');const d=JSON.parse(r.json) as DocumentArtifact;if(digest(d.body)!==d.digest)throw Error('Document digest mismatch');const pursuit=this.service.detail({kind:'pursuit',id:d.pursuitId},access);if(!pursuit.goal)throw new CoreError('CONFLICT','Document pursuit has been withdrawn');return d;
+  const r=this.db.query('SELECT json FROM documents WHERE ref=?').get(ref) as {json:string}|null;
+  if(!r)throw new CoreError('NOT_FOUND','Document not found');
+  const d=JSON.parse(r.json) as DocumentArtifact;
+  if(digest(d.body)!==d.digest)throw Error('Document digest mismatch');
+  const pursuit=this.service.detail({kind:'pursuit',id:d.pursuitId},access);
+  if(!pursuit.goal)throw new CoreError('CONFLICT','Document pursuit has been withdrawn');
+  return d;
  }
  list(pursuitId:string,access?:CoreAccess){
   const reader=access??{subject:'mind:artifact-reader',role:'runtime' as const,scopes:[{}]};

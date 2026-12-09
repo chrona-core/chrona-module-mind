@@ -4,9 +4,9 @@ import { randomUUID, createHash } from 'node:crypto';
 import { redactSensitiveText } from './core-redaction';
 import { applicationReceiptRef, type CoreActions, type DocumentArtifact } from './core-actions';
 import { artifactToolResult, type ArtifactChunk } from './core-artifact';
-import { CoreExecutionJournal, CoreExecutor, type CoreCall, type Execution, type ToolFact } from './core-execution';
+import { CoreExecutionJournal, CoreExecutor, type CoreCall, type Execution, type ExecutionHooks, type ToolFact } from './core-execution';
 import { canonical, coreDigest, objectRetractionId, sessionRetractionId, type CoreMindStore } from './core-store';
-import type { Evidence, ProgressCandidate, Pursuit, Understanding, VerifiedProgress } from './core-types';
+import { CoreError, type Evidence, type ProgressCandidate, type Pursuit, type Understanding, type VerifiedProgress } from './core-types';
 
 export type VerifierBinding = { moduleId: string; hash: string; runId: string };
 export type VerdictInput = {
@@ -25,9 +25,9 @@ export type VerificationOptions = {
   store: Pick<CoreMindStore, 'read'>; actions: Pick<CoreActions, 'read'>; call: CoreCall;
   self: () => { moduleId: string; hash: string };
   executionIdentity?: () => Execution['principal'];
+  selectProvider?: ExecutionHooks['selectProvider'];
   /** Main's outstanding worker command, including prepared/unknown/settling, not just active=true. */
   hasActiveRun: () => boolean;
-  otherStarts?: (now:string) => number;
   lifecycleFacts?: (pursuitId: string) => unknown[];
 };
 type Material = { candidate: ProgressCandidate; pursuit: Pursuit; understandings: Understanding[]; evidence: Evidence[]; documents: DocumentArtifact[];
@@ -82,13 +82,14 @@ export class CoreVerification {
       CREATE TABLE IF NOT EXISTS verification_verdicts(request_id TEXT NOT NULL, run_id TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(request_id,run_id));`);
     this.executor = new CoreExecutor(this.journal, options.call, {
       identity: options.executionIdentity ?? options.self,
+      selectProvider: options.selectProvider,
       current: e => this.current(this.request(e.id)),
       settle: async e => this.settle(e),
     });
   }
   private request(id: string): Request {
     const row = this.journal.db.query('SELECT json FROM verification_requests WHERE id=?').get(id) as { json: string } | null;
-    if (!row) throw Error('Verification request not found');
+    if (!row) throw new CoreError('NOT_FOUND', 'Verification request not found');
     return JSON.parse(row.json) as Request;
   }
   private save(request: Request) {
@@ -251,7 +252,6 @@ export class CoreVerification {
         offset = (artifactToolResult(document, offset) as ArtifactChunk).nextOffset;
       }
     }
-    if (readCalls + 1 > 60) throw Error('Complete artifact reads and verdict exceed the 60 tool-call budget; narrow the candidate artifact set');
     // Full documents come only from actual artifact tool reads, never a worker/model summary.
     const data = { candidateRef: c.receipt, pursuitId: c.pursuitId, goal: material.pursuit.goal,
       completionCriteria: material.pursuit.completionCriteria, understandings: material.understandings,
@@ -267,7 +267,7 @@ export class CoreVerification {
       const e = this.journal.prepare({ principal: identity, purpose: 'pursuit', subject: c.pursuitId, revision: c.pursuitRevision,
         visibilityRevision: c.visibilityRevision, tools: (readCalls ? ['artifact', 'verdict'] : ['verdict'])
           .map(tool => ({ moduleId: identity.moduleId, tool, direct: true })),
-        prompt: verifyPrompt(data) }, now,24-(this.options.otherStarts?.(now)??0));
+        prompt: verifyPrompt(data) }, now);
       const request: Request = { id: e.id, candidateId, candidateRef: c.receipt, fingerprint: materialFingerprint, identity,
         workerRunId: worker.runId!, workerContextId: worker.contextId!, ...(inline ? { suppliedArtifactDigest: coreDigest(fullArtifacts) } : {}), ...(foregroundAnswerRefs.length ? { foregroundAnswerRefs } : {}), artifacts: material.documents.map(({ ref, digest }) => ({ ref, digest })) };
       e.args.prompt = (e.args.prompt as string).replace('REQUEST_ID', JSON.stringify(e.id));
@@ -278,26 +278,28 @@ export class CoreVerification {
   verdict(input: Omit<VerdictInput, 'candidateRef' | 'artifacts' | 'observations'> & Partial<Pick<VerdictInput, 'candidateRef' | 'artifacts'>> & {
     observations: Array<Omit<VerdictInput['observations'][number], 'criterion'> & { criterion?: string }>;
   }, binding: VerifierBinding): VerdictReceipt {
-    if (!object(input) || typeof input.requestId !== 'string') throw Error('Invalid bounded verdict input');
+    if (!object(input) || typeof input.requestId !== 'string' || !['accepted', 'needs-work', 'rejected'].includes(input.decision) ||
+      !Array.isArray(input.observations) || input.observations.length > 30 || Buffer.byteLength(JSON.stringify(input)) > 32768)
+      throw new CoreError('INVALID_INPUT', 'Invalid bounded verdict input: expected requestId, decision, and observations');
     return this.journal.db.transaction(() => {
       const r = this.request(input.requestId), e = this.journal.get(r.id);
       // During lost-admission recovery the true caller may arrive before agent.run's reply. Persist by authenticated
       // caller run; only the subsequently recovered original run's matching tool result can use that receipt.
       if (!binding || typeof binding.runId !== 'string' || !binding.runId || binding.moduleId !== r.identity.moduleId || binding.hash !== r.identity.hash ||
         (e.runId ? binding.runId !== e.runId : e.status !== 'unknown') || binding.runId === r.workerRunId || e.contextId === r.workerContextId ||
-        e.settled || e.stopRequested || !this.current(r)) throw Error('Verdict requires the actual current independent verifier caller/run');
+        e.settled || e.stopRequested || !this.current(r))
+        throw new CoreError('FORBIDDEN', 'Verdict requires the actual current independent verifier caller/run');
       if (input.candidateRef !== undefined && input.candidateRef !== r.candidateRef ||
-        input.artifacts !== undefined && !same(input.artifacts, r.artifacts) ||
-        !['accepted', 'needs-work', 'rejected'].includes(input.decision) || !Array.isArray(input.observations) ||
-        input.observations.length > 30 || Buffer.byteLength(JSON.stringify(input)) > 32768)
-        throw Error('Verdict does not match the exact candidate and artifact digests');
+        input.artifacts !== undefined && !same(input.artifacts, r.artifacts))
+        throw new CoreError('INVALID_INPUT', 'Verdict does not match the exact candidate and artifact digests');
       const m = this.material(r.candidateId);
       const criteria = m.pursuit.completionCriteria;
       if (input.observations.length !== criteria.length || input.observations.some((o, i) =>
         !object(o) || (o.criterion !== undefined && o.criterion !== criteria[i]) || typeof o.satisfied !== 'boolean' ||
         typeof o.observation !== 'string' || !o.observation.trim() || o.observation.length > 8192 ||
         !Array.isArray(o.artifactRefs) || o.artifactRefs.length > 20 || o.artifactRefs.some(ref => typeof ref !== 'string' || !m.candidate.artifactRefs.includes(ref)) ||
-        o.excerpt !== undefined && (typeof o.excerpt !== 'string' || o.excerpt.length > 8192))) throw Error('Every criterion requires a bounded actual observation');
+        o.excerpt !== undefined && (typeof o.excerpt !== 'string' || o.excerpt.length > 8192)))
+        throw new CoreError('INVALID_INPUT', 'Every criterion requires a bounded actual observation');
       const bound: VerdictInput = { ...input, candidateRef: r.candidateRef, artifacts: r.artifacts,
         observations: input.observations.map((observation, i) => ({ ...observation, criterion: criteria[i]! })) };
       if (input.foregroundAnswer !== undefined) {
@@ -305,14 +307,14 @@ export class CoreVerification {
         if (input.decision !== 'accepted' || !object(answer) || !r.foregroundAnswerRefs?.includes(answer.evidenceId) ||
           typeof answer.excerpt !== 'string' || !answer.excerpt.trim() || answer.excerpt.length > 8192 ||
           !m.evidence.find(e => e.id === answer.evidenceId)?.content?.text?.includes(answer.excerpt))
-          throw Error('Foreground answer requires an exact excerpt from an authenticated result for this request');
+          throw new CoreError('INVALID_INPUT', 'Foreground answer requires an exact excerpt from an authenticated result for this request');
       }
       if (input.decision === 'accepted' && !this.meetsCriteria(m, bound))
-        throw Error('Acceptance requires satisfied criteria and exact original document excerpts or the authenticated foreground answer');
+        throw new CoreError('INVALID_INPUT', 'Acceptance requires satisfied criteria and exact original document excerpts or the authenticated foreground answer');
       const prior = this.journal.db.query('SELECT json FROM verification_verdicts WHERE request_id=? AND run_id=?').get(r.id, binding.runId) as { json: string } | null;
       if (prior) {
         const v = JSON.parse(prior.json) as NonNullable<Request['verdict']>;
-        if (!same(v.input, bound) || !same(v.binding, binding)) throw Error('A persisted verifier verdict cannot change');
+        if (!same(v.input, bound) || !same(v.binding, binding)) throw new CoreError('CONFLICT', 'A persisted verifier verdict cannot change');
         return v.receipt;
       }
       const receipt = { receipt: randomUUID(), requestId: r.id, candidateRef: r.candidateRef };

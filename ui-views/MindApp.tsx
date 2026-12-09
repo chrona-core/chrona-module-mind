@@ -311,12 +311,12 @@ export function MindApp({ context }: {
     }
     async function write(tool: string, payload: Data, success: string, done?: (result: Data) => void, exactArgs = false, validate?: (result: Data) => void, recovery?: WriteRecovery) {
         if (writeLock.current) return;
-        if (pending.current && !(tool === 'delivery' && pending.current.reconciling && pending.current.reconciliationId && payload.input === JSON.stringify({ operation: 'withdraw', id: pending.current.reconciliationId }))) return;
+        if (pending.current && !(tool === 'delivery' && pending.current.reconciling && pending.current.reconciliationId && payload.operation === 'withdraw' && payload.id === pending.current.reconciliationId)) return;
         if (!exactArgs && typeof overview?.visibilityRevision !== 'number') {
             setError('缺少最新撤回版本，请先刷新核对。');
             return;
         }
-        pending.current = { tool, args: exactArgs ? payload : { input: JSON.stringify({ actionKey: crypto.randomUUID(), expectedVisibilityRevision: overview?.visibilityRevision, ...payload }) }, success, done, validate, recovery };
+        pending.current = { tool, args: exactArgs ? payload : { ...(tool === 'recovery' ? {} : { actionKey: crypto.randomUUID() }), expectedVisibilityRevision: overview?.visibilityRevision, ...payload }, success, done, validate, recovery };
         await sendPending();
     }
     const application = list(overview?.applications).find(a => a.id === feedbackApp);
@@ -339,7 +339,7 @@ export function MindApp({ context }: {
             const needle = taskSearch.trim().toLocaleLowerCase();
             const haystack = `${titleFor(t, text(p.goal, text(p.title)))}
 ${text(p.summary)}
-${text(p.waitReason)}
+${message(text(p.waitReason))}
 ${text(p.nextStep)}`.toLocaleLowerCase();
             if (!haystack.includes(needle)) return false;
         }
@@ -503,7 +503,7 @@ ${text(p.nextStep)}`.toLocaleLowerCase();
         setSettingsFields(issues);
         if (Object.keys(issues).length) return;
         setSettingsFeedback(null);
-        void write('settings', { patch: JSON.stringify(settingsPatch), revision: settingsDraft.revision }, '设置已保存。', result => {
+        void write('settings', { patch: settingsPatch, revision: settingsDraft.revision }, '设置已保存。', result => {
             setSettingsFeedback('设置已保存。');
             const saved = result.value ?? result.settings;
             if (object(saved) && typeof saved.revision === 'number') {
@@ -521,7 +521,6 @@ ${text(p.nextStep)}`.toLocaleLowerCase();
         .map(id => pursuits.find(item => item.id === id)).filter(object);
     const showComposer = !!selected || reportOpen || rememberOpen;
     const standaloneSettings = context.props?.view === 'settings';
-    const settingsHref = context.props?.moduleId ? `/apps/${encodeURIComponent(context.props.moduleId)}?tab=settings` : undefined;
     async function changeView(next: MindProps['view']) {
         if (busy || uncertain) return false;
         if (view === 'settings' && next !== 'settings' && settingsDirty && !await confirm({ title: t('离开此页会丢失尚未保存的设置。继续？'), cancel: t('取消') })) return false;
@@ -608,9 +607,7 @@ ${text(p.nextStep)}`.toLocaleLowerCase();
             <Button size="sm" variant="ghost" disabled={loading || busy} onClick={refresh}>{t('刷新')}</Button>
             {view === 'settings'
                 ? <Button size="sm" variant="outline" onClick={() => void changeView('overview')}>{t('返回跟进事项')}</Button>
-                : settingsHref
-                    ? <Button size="sm" variant="ghost" nativeButton={false} render={<a href={settingsHref}/>}><Settings2 size={15} aria-hidden="true"/>{t('设置')}</Button>
-                    : <Button size="sm" variant="ghost" onClick={() => void changeView('settings')}><Settings2 size={15} aria-hidden="true"/>{t('设置')}</Button>}
+                : <Button size="sm" variant="ghost" onClick={() => void changeView('settings')}><Settings2 size={15} aria-hidden="true"/>{t('设置')}</Button>}
             <Button size="sm" variant={decisions.length ? 'outline' : 'primary'} onClick={() => void openReport()}>{t('报告问题')}</Button>
         </> : undefined}
         tabs={!standaloneSettings && view !== 'settings' ? <Tabs

@@ -184,33 +184,63 @@ export class CoreTransaction {
     }
     if (!result.checkpoints.length) result.unknowns.push("no_source_coverage");
   }
-  private contextCandidates(options: Pick<ContextCollection, "applies" | "readable" | "includeCompleted" | "includeEndedFollowUps" | "excludePursuitId">): ContextCandidate[] {
+  private contextCandidates(options: Pick<ContextCollection, "applies" | "readable" | "includeCompleted" | "includeEndedFollowUps" | "excludePursuitId">,
+    understandings: Understanding[] = this.list("understanding"), pursuits: Pursuit[] = this.list("pursuit"),
+    prefilter: (item: Understanding | Pursuit) => boolean = () => true): ContextCandidate[] {
     const evidence = new Map<string, CoreRecords["evidence"] | undefined>();
     const source = (id: string) => {
       if (!evidence.has(id)) evidence.set(id, this.get("evidence", id));
       return evidence.get(id);
     };
-    const checkpoints = this.list("checkpoint"), understandings = new Map(this.list("understanding").map(u => [u.id, u]));
+    const checkpoints = new Map(this.list("checkpoint").map(cp => [cp.sourceIdentity, cp]));
     const items: Array<{ kind: ContextCandidate["kind"]; item: Understanding | Pursuit }> = [
-      ...[...understandings.values()].filter(u => options.applies(u) && u.status !== "retracted").map(item => ({ kind: "understandings" as const, item })),
-      ...this.list("pursuit").filter(p => p.id !== options.excludePursuitId && options.applies(p) &&
+      ...understandings.filter(u => u.status !== "retracted" && options.applies(u) && prefilter(u)).map(item => ({ kind: "understandings" as const, item })),
+      ...pursuits.filter(p => p.id !== options.excludePursuitId && options.applies(p) && prefilter(p) &&
         (p.status !== "ended" || options.includeEndedFollowUps && p.followUp?.phase === "closed") &&
         (options.includeCompleted || p.status !== "done")).map(item => ({ kind: "pursuits" as const, item })),
     ];
     return items.flatMap(({ kind, item }) => {
       const refs = "supportingRefs" in item ? [...item.supportingRefs, ...item.opposingRefs] : [...item.evidenceRefs,
-        ...item.understandingRefs.flatMap(id => { const u = understandings.get(id); return u ? [...u.supportingRefs, ...u.opposingRefs] : ["missing-understanding"]; })];
+        ...item.understandingRefs.flatMap(id => { const u = this.get("understanding", id); return u ? [...u.supportingRefs, ...u.opposingRefs] : ["missing-understanding"]; })];
       const sources = [...new Set(refs)].map(source);
       // Missing/unreadable evidence or incomplete coverage cannot rank or expose copied prose.
-      const ready = sources.every(e => e && !e.retractedAt && !e.expiredAt && options.readable(e.scope) &&
-        (e.sourceIdentity === "owner" || e.sourceIdentity === "mind-owner" || checkpoints.some(cp =>
-          cp.sourceIdentity === e.sourceIdentity && cp.epoch === e.epoch && cp.scopeRevision === e.scopeRevision && cp.coverage.complete)));
+      const ready = sources.every(e => {
+        if (!e || e.retractedAt || e.expiredAt || !options.readable(e.scope)) return false;
+        if (e.sourceIdentity === "owner" || e.sourceIdentity === "mind-owner") return true;
+        const cp = checkpoints.get(e.sourceIdentity);
+        return cp?.epoch === e.epoch && cp.scopeRevision === e.scopeRevision && cp.coverage.complete && !cp.coverage.gap;
+      });
       return ready ? [{ kind, item, evidence: sources as CoreRecords["evidence"][], score: 0 }] : [];
     });
   }
-  visiblePursuits(options: Pick<ContextCollection, "applies" | "readable" | "limit" | "includeEndedFollowUps">): Pursuit[] {
-    return this.contextCandidates({ ...options, includeCompleted: true }).filter(c => c.kind === "pursuits").map(c => c.item as Pursuit)
-      .sort((a,b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)).slice(0, options.limit);
+  turnReferences(sessionId: string, sourceModuleId: string, query: string, scope: { epoch: string; scopeRevision: number }): string[] {
+    if (!query.trim() || Buffer.byteLength(query) > 8192 || this.settings().restoreBlocked) return [];
+    const checkpoint = this.get("checkpoint", sourceModuleId);
+    if (!checkpoint?.coverage.complete || checkpoint.coverage.gap || checkpoint.epoch !== scope.epoch ||
+      checkpoint.scopeRevision !== scope.scopeRevision) return [];
+    const queryTerms = contextTerms(query);
+    const normalizedQuery = query.normalize("NFKC").toLowerCase();
+    const now = Date.now();
+    const applies = (scope: Scope) => !scope.projectId && (!scope.sessionId || scope.sessionId === sessionId);
+    const candidates = this.contextCandidates({ applies: item => applies(item.scope), readable: applies }, undefined, undefined, item => {
+      if ("value" in item ? item.status !== "active" || item.explicitness !== "explicit" || item.opposingRefs.length ||
+        item.expiresAt && Date.parse(item.expiresAt) <= now : item.paused || item.status !== "active" && item.status !== "waiting") return false;
+      const subject = "value" in item ? item.value : item.goal;
+      return !normalizedQuery.includes(subject.normalize("NFKC").toLowerCase()) &&
+        [...contextTerms(subject)].filter(([term, weight]) => weight >= 1 && queryTerms.has(term)).length >= 2;
+    }).filter(({ item, evidence }) => evidence.length > 0 && !evidence.some(e => e.content?.truncated) &&
+      ("value" in item || evidence.some(e => e.sourceIdentity === sourceModuleId && e.origin.rootId === sessionId)));
+    rankContext(query, candidates);
+    return candidates.sort((a, b) => b.score - a.score).slice(0, 3).map(({ item }) =>
+      "value" in item ? item.value.slice(0, 400) : `${item.goal.slice(0, 350)} (${item.status})${item.nextStep ? `\n${item.nextStep.slice(0, 350)}` : ""}`);
+  }
+  conversationPursuits(sourceIdentity: string, sessionId: string, readable: ContextCollection["readable"]): Pursuit[] {
+    const pursuits = this.db.query<{ data: string }, [string, string]>(`SELECT p.data FROM mind_records p WHERE p.kind='pursuit' AND EXISTS (
+      SELECT 1 FROM json_each(p.data, '$.evidenceRefs') ref JOIN mind_records e ON e.kind='evidence' AND e.id=ref.value
+      WHERE json_extract(e.data, '$.sourceIdentity')=? AND json_extract(e.data, '$.origin.rootId')=?
+    )`).all(sourceIdentity, sessionId).map(row => JSON.parse(row.data) as Pursuit);
+    return this.contextCandidates({ applies: ({ scope }) => readable(scope), readable, includeCompleted: true, includeEndedFollowUps: true }, [], pursuits)
+      .map(c => c.item as Pursuit).sort((a,b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)).slice(0, 8);
   }
   private addContextRecord(result: ContextResult, candidate: ContextCandidate, options: ContextCollection): void {
     if (result.understandings.length + result.pursuits.length >= options.limit) { result.truncated = true; return; }

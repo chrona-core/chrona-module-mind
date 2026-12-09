@@ -122,17 +122,18 @@ class Harness {
     const evidence = this.ingest('Please prepare a train itinerary arriving before noon. The published timetable says depart 09:00 and arrive 11:30. Remember that I prefer trains.');
     await this.runtime.tick(true);
     const understand = this.gateway.runs()[0];
-    expect(understand.args.tools as Target[]).toContainEqual({ moduleId: identity.moduleId, tool: 'remember' });
-    expect(understand.args.tools as Target[]).not.toContainEqual({ moduleId: identity.moduleId, tool: 'action' });
+    expect(understand.args.tools as Target[]).toContainEqual({ moduleId: identity.moduleId, tool: 'remember', direct: true });
+    expect(understand.args.tools as Target[]).not.toContainEqual(expect.objectContaining({ moduleId: identity.moduleId, tool: 'action' }));
     const access = this.workerAccess();
     expect(access.execution?.runRef).toBe(understand.runId);
+    const enqueuedAt = Date.now();
     const remembered = this.runtime.admission.enqueue('remember', { actionKey: 'request:preference', expectedRevision: 0, expectedVisibilityRevision: this.store.read().visibilityRevision,
-      kind: 'preference', value: 'Prefers trains', scope, explicitness: 'explicit', supportingRefs: [evidence] }, access);
+      kind: 'preference', value: 'Prefers trains', scope, explicitness: 'explicit', supportingRefs: [evidence] }, access, new Date(enqueuedAt).toISOString());
     this.gateway.result(understand.runId, 'remember', remembered);
     // Both candidates cite the original source; pending memory is not an active understanding dependency.
     const pursued = this.runtime.admission.enqueue('pursue', { actionKey: 'request:itinerary', expectedRevision: 0, expectedVisibilityRevision: this.store.read().visibilityRevision,
       semanticKey: 'train-before-noon', goal: 'Prepare a useful train itinerary arriving before noon', completionCriteria: [criterion], scope,
-      reason: 'explicit-goal', evidenceRefs: [evidence] }, access);
+      reason: 'explicit-goal', evidenceRefs: [evidence] }, access, new Date(enqueuedAt + 1).toISOString());
     this.gateway.result(understand.runId, 'pursue', pursued);
     expect(this.store.read().understandings).toEqual([]); expect(this.store.read().pursuits).toEqual([]);
     await this.runtime.tick(true);
@@ -442,14 +443,19 @@ test('startup holds a persisted terminal observation until the current version i
   } finally { f.cleanup(); }
 });
 
+async function loseItineraryRunReply(f: Harness) {
+  const evidence = f.ingest('Please prepare a train itinerary arriving before noon using the original timetable.');
+  f.service.pursue({ actionKey: 'owner:train-goal', expectedRevision: 0, expectedVisibilityRevision: f.store.read().visibilityRevision,
+    semanticKey: 'train-before-noon', goal: 'Prepare a train itinerary before noon', completionCriteria: [criterion],
+    scope, reason: 'explicit-goal', evidenceRefs: [evidence] }, owner);
+  f.gateway.loseNextRunReply = true;
+  await f.runtime.tick(true);
+  return { original: f.runtime.journal.outstanding()!, worker: f.gateway.runs()[0]! };
+}
+
 test('lost original command reply is reconciled with its original key and exact arguments before any admission run', async () => {
   const f = new Harness(); try {
-    const evidence = f.ingest('Please prepare a train itinerary arriving before noon using the original timetable.');
-    f.service.pursue({ actionKey: 'owner:train-goal', expectedRevision: 0, expectedVisibilityRevision: f.store.read().visibilityRevision,
-      semanticKey: 'train-before-noon', goal: 'Prepare a train itinerary before noon', completionCriteria: [criterion],
-      scope, reason: 'explicit-goal', evidenceRefs: [evidence] }, owner);
-    f.gateway.loseNextRunReply = true; await f.runtime.tick(true);
-    const original = f.runtime.journal.outstanding()!, worker = f.gateway.runs()[0];
+    const { original, worker } = await loseItineraryRunReply(f);
     expect(original).toMatchObject({ runId: null, status: 'unknown', settled: false });
     const { receipt } = pauseRequest(f);
     f.restart();
@@ -469,6 +475,27 @@ test('lost original command reply is reconciled with its original key and exact 
     f.gateway.finish(worker.runId); await f.runtime.tick(true);
     expect(f.runtime.pendingControl(f.pursuit.id)).toBe(true);
     await acceptControl(f, receipt.requestId);
+  } finally { f.cleanup(); }
+});
+
+test('[MIND-030] active control admission holds the worker dispatch slot after lost-reply recovery', async () => {
+  const f = new Harness();
+  try {
+    const { original, worker } = await loseItineraryRunReply(f);
+    const { receipt } = pauseRequest(f);
+    f.restart();
+    await f.runtime.tick(true);
+    expect(f.gateway.runCalls).toEqual([original.key, original.key]);
+    expect(f.runtime.journal.outstanding()).toMatchObject({ runId: worker.runId, stopRequested: true, stopConfirmed: false });
+
+    f.gateway.finish(worker.runId);
+    await f.runtime.tick(true);
+    const admission = f.runtime.admission.outstanding()!;
+    expect(admission).toMatchObject({ subject: receipt.requestId, active: true });
+    expect(f.runtime.journal.get(original.id)).toMatchObject({ settled: true, stopConfirmed: true });
+    expect(f.gateway.runs().filter(run => run.active).map(run => run.runId)).toEqual([admission.runId]);
+    expect(f.runtime.admission.view(receipt.requestId).status).toBe('pending');
+    expect(f.gateway.runCalls).toEqual([original.key, original.key, admission.key]);
   } finally { f.cleanup(); }
 });
 

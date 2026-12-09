@@ -7,6 +7,7 @@ import {CoreMindStore} from './core-store';
 import {CoreMindService} from './core-service';
 import {syncFollowUps} from './core-follow-up';
 import {CoreActions, type DocumentArtifact} from './core-actions';
+import {artifactToolResult} from './core-artifact';
 import {CoreApplication} from './core-application';
 import {CoreRuntime,RUNTIME_ACCESS,type RuntimeHooks} from './core-runtime';
 import {readCapabilities,selectMindTools} from './core-capabilities';
@@ -16,7 +17,7 @@ import {CoreObservationCoordinator} from './core-observation';
 import {ingestApplicationOperation} from './core-sources';
 import type {CoreAccess} from './core-types';
 import type {CoreCall,CoreExecutionJournal,Execution,ToolFact} from './core-execution';
-import {assertExplicitRetryIssuesFreshAttempt,assertPoisonedHeadDoesNotStarveTail,assertTerminalRecordsReleaseQuota} from '../Chrona/packages/kernel/src/__testing__/state-machine-invariants';
+import {assertExplicitRetryIssuesFreshAttempt,assertTerminalRecordsReleaseQuota} from '../Chrona/packages/kernel/src/__testing__/state-machine-invariants';
 
 const identity={moduleId:'mind-retry',hash:'v1'};
 const owner:CoreAccess={subject:'authenticated-owner',role:'owner',scopes:[{}]};
@@ -71,7 +72,7 @@ class Fixture {
   if(target==='agent.run'){
    this.keys.push(options!.key!);const prior=this.gateway.query('SELECT json FROM runs WHERE key=?').get(options!.key!) as {json:string}|null;
    if(prior){const r=JSON.parse(prior.json) as Run;expect(r.args).toEqual(args);return r;}
-   expect(this.runs().some(r=>r.active)).toBe(false);
+   expect(this.runs().filter(r=>r.active).length).toBeLessThan(3);
    const n=this.runs().length+1,r:Run={runId:`run-${n}`,contextId:`context-${n}`,status:'running',active:true,ended:false,items:[],args:structuredClone(args)};
    this.gateway.query('INSERT INTO runs(key,json) VALUES(?,?)').run(options!.key!,JSON.stringify(r));
    if(this.loseReply){this.loseReply=false;throw Error('Lost original command reply');}return r;
@@ -552,21 +553,21 @@ test('pending capability discovery never owns the reconciliation guard or blocks
  }finally{release?.();f.close();}
 });
 
-test('worker, artifact verifier and semantic admission share the 24 daily starts across restart',async()=>{
+test('settled history above the former daily cap does not block workers after restart',async()=>{
  const f=new Fixture();try{
-  f.seed(f.runtime.journal,8);f.seed(f.runtime.verification.journal,8);f.seed(f.runtime.admission.journal,7);f.goal();
-  f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(0);expect(f.runtime.view().budget.starts).toBe(23);
-  f.advance(86400000);await f.runtime.tick();expect(f.runs()).toHaveLength(1);expect(f.runtime.view().budget.starts).toBe(1);
+  f.seed(f.runtime.journal,25);f.seed(f.runtime.verification.journal,8);f.seed(f.runtime.admission.journal,7);f.goal();
+  f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(1);expect(f.runtime.view().budget.starts).toBe(26);
+  f.finish();await f.runtime.tick();f.advance(86400000);await f.runtime.tick();expect(f.runtime.view().budget.starts).toBe(0);
  }finally{f.close();}
 });
 
-test('eight daily opportunity starts suppress further opportunities without hot-loop errors',async()=>{
+test('a ninth opportunity can start and keeps its original Run across restart',async()=>{
  const f=new Fixture();try{
   for(let i=0;i<3;i++){f.goal(`source-${i}`);f.control('pause',`pause-source-${i}`);}
   const evidenceRefs=f.store.read().evidence.map(e=>e.id);
   f.service.pursue({actionKey:'improvement',expectedRevision:0,expectedVisibilityRevision:f.store.read().visibilityRevision,semanticKey:'improve',goal:'Improve the recurring workflow',completionCriteria:['Useful improvement'],scope:{},reason:'improvement',evidenceRefs},owner);
-  f.seed(f.runtime.journal,8,'opportunity');await f.runtime.tick();expect(f.runs()).toHaveLength(0);expect(f.runtime.view().budget.opportunities).toBe(8);expect(f.runtime.lastError).toBeNull();
-  f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(0);
+  f.seed(f.runtime.journal,8,'opportunity');await f.runtime.tick();expect(f.runs()).toHaveLength(1);expect(f.runtime.view().budget.opportunities).toBe(9);expect(f.runtime.lastError).toBeNull();
+  f.restart();await f.runtime.tick();expect(f.runs()).toHaveLength(1);
  }finally{f.close();}
 });
 
@@ -640,33 +641,7 @@ test.each([true,false])('restart releases an older actor from terminal evidence 
  }finally{f.close();}
 });
 
-for(const tail of ['explicit-goal','understanding','last-start-understanding'] as const)test(`capped opportunities do not starve ${tail} behind the head`,async()=>{
- const f=new Fixture();let healthy='';try{
-  await assertPoisonedHeadDoesNotStarveTail({windowSize:1,maxTicks:2,
-   seedBlockedHead:count=>{
-    for(let i=0;i<3;i++){f.goal(`source-${i}`);f.control('pause',`pause-source-${i}`);}
-    const evidenceRefs=f.store.read().evidence.map(e=>e.id);
-    for(let i=0;i<count;i++)f.service.pursue({actionKey:`improvement-${i}`,expectedRevision:0,expectedVisibilityRevision:f.store.read().visibilityRevision,
-     semanticKey:`improve-${i}`,goal:`Improve recurring workflow ${i}`,completionCriteria:['Useful improvement'],scope:{},reason:'improvement',evidenceRefs},owner);
-    f.seed(f.runtime.journal,8,'opportunity');
-    if(tail==='last-start-understanding')f.seed(f.runtime.journal,15);
-   },
-   seedHealthyTail:()=>{
-    if(tail==='explicit-goal'){healthy=f.goal('healthy-explicit-goal').id;return;}
-    if(tail==='last-start-understanding')f.goal('needs-two-starts');
-    f.service.ingest({sourceIdentity:'chat-tail',epoch:'one',expectedCheckpointRevision:0,nextCursor:'2',scopeRevision:1,capturedAt:f.now,coverage:{complete:true},events:[
-     {id:'tail-user',eventId:'tail-user',cursor:'1',object:{kind:'message',id:'tail-user',revision:1},kind:'message',actor:'user',scope:{},origin:{rootId:'tail'},occurredAt:f.now,receivedAt:f.now,scopeRevision:1,content:{text:'Remember my preference for trains',truncated:false}},
-     {id:'tail-ended',eventId:'tail-ended',cursor:'2',object:{kind:'execution',id:'tail',revision:1},kind:'operation',actor:'application',scope:{},origin:{rootId:'tail'},occurredAt:f.now,receivedAt:f.now,scopeRevision:1,content:{text:JSON.stringify({foregroundActive:false,pendingCommand:false,terminalConfirmed:true}),truncated:false}}
-    ]},RUNTIME_ACCESS);
-   },tick:async()=>{f.restart();await f.runtime.tick(true);},
-   isTailProcessed:()=>!!f.runs().length&&(tail==='explicit-goal'?f.store.read().pursuits.find(p=>p.id===healthy)?.currentActor?.runRef===f.runs()[0].runId:f.runtime.journal.outstanding()?.purpose==='understand')
-  });
-  expect(f.runs()).toHaveLength(1);expect(f.runtime.view().budget.opportunities).toBe(8);expect(f.runtime.lastError).toBeNull();
-  if(tail==='last-start-understanding')expect(f.runtime.view().budget.starts).toBe(24);
- }finally{f.close();}
-});
-
-test('a queued review survives an exhausted budget while an independent exact-check pursuit uses the final slot',async()=>{
+test('a review and independent exact-check pursuit can start together',async()=>{
  const f=new Fixture();try{
   const held=f.goal('held-for-review');f.control('pause','pause-held');
   const p=f.pursuit;
@@ -677,12 +652,49 @@ test('a queued review survives an exhausted budget while an independent exact-ch
   f.store.update(tx=>tx.put('pursuit',{...independent,resultAssertions:[{moduleId:'catalog',tool:'lookup',argsDigest:'a'.repeat(64),path:['ok'],equals:true}]}));
   f.seed(f.runtime.journal,22);f.seed(f.runtime.admission.journal,1);
   await f.runtime.tick();
-  expect(f.runs()).toHaveLength(1);expect(f.pursuit.currentActor?.runRef).toBe(f.runs()[0].runId);
-  f.finish();await f.runtime.tick();
+  expect(f.runs()).toHaveLength(2);
+  expect(f.store.read().pursuits.find(p=>p.id===independent.id)?.currentActor?.runRef).toBe(f.runtime.journal.outstanding()?.runId!);
+  expect(f.runtime.admission.outstanding()?.subject).toBe(request.requestId);
   expect(f.runtime.admission.view(request.requestId).status).toBe('pending');
   expect(f.runtime.pendingControl(held.id)).toBe(true);
   f.advance(86400000);await f.runtime.tick();
   expect(f.runtime.admission.outstanding()?.subject).toBe(request.requestId);
+ }finally{f.close();}
+});
+
+test('an uncertain verifier persists a second assessment without occupying its worker lane or losing aged workers',async()=>{
+ const f=new Fixture();try{
+  const produce=()=>{
+   const worker=f.runtime.journal.outstanding()!,p=f.pursuit,run=f.runs().find(r=>r.runId===worker.runId)!;
+   const access=f.runtime.accessForCaller('adapter:mind',true,run.runId);
+   const mutation={pursuitId:p.id,expectedRevision:p.revision,expectedVisibilityRevision:f.store.read().visibilityRevision};
+   const document=f.actions.create({...mutation,actionKey:`${p.id}:doc`,target:'document',arguments:{},document:{title:'Result',body:'A usable result'}},access);
+   const progress=f.service.progress({...mutation,actionKey:`${p.id}:progress`,summary:'Result ready',artifactRefs:[document.ref],originalReceiptRef:document.ref,evidenceRefs:p.evidenceRefs,desiredStatus:'done'},access);
+   for(const [tool,output] of [['action',artifactToolResult(document)],['progress',progress]] as const)run.items.push({kind:'tool-result',payload:{type:'tool-result',value:{...identity,runId:run.runId,callId:tool,target:{moduleId:identity.moduleId,tool},status:'succeeded',outputState:'complete',output}}});
+   f.save({...run,ended:true,active:false,status:'finished'});
+   return worker;
+  };
+  f.goal('first');await f.runtime.tick();const first=produce();await f.runtime.tick();
+  const verifier=f.runtime.verification.outstanding()!;
+  f.save({...f.runs().find(run=>run.runId===verifier.runId)!,status:'unknown'});
+  const secondPursuit=f.goal('second');await f.runtime.tick();const second=produce();
+  const third=f.goal('third');await f.runtime.tick();
+  expect(f.runtime.journal.find(second.id)?.settled).toBe(true);
+  expect(f.runtime.journal.outstanding()?.subject).toBe(third.id);
+  expect(f.runtime.verification.outstanding()?.id).toBe(verifier.id);
+  expect(f.runtime.verification.journal.all().find(e=>e.subject===secondPursuit.id)?.status).toBe('prepared');
+  for(const worker of [first,second]){
+   const stored=f.runtime.journal.get(worker.id);
+   f.runtime.journal.save({...stored,createdAt:new Date(Date.parse(f.now)-31*86400000).toISOString()});
+  }
+  f.restart();f.finish();await f.runtime.tick();
+  expect(f.runtime.journal.find(first.id)).toBeDefined();
+  expect(f.runtime.journal.find(second.id)).toBeDefined();
+  const activeVerifier=f.runs().find(run=>run.runId===verifier.runId)!;
+  f.save({...activeVerifier,active:false,ended:true,status:'failed'});
+  await f.runtime.tick();await f.runtime.tick();
+  expect(f.runtime.verification.outstanding()?.subject).toBe(secondPursuit.id);
+  expect(f.runtime.lastError).toBeNull();
  }finally{f.close();}
 });
 
@@ -742,14 +754,14 @@ test('successive concrete development checkpoints are limited to three attempts 
  }finally{f.close();}
 });
 
-test('a timed-out development worker resumes saved concrete work only after confirmed stop',async()=>{
+test('a long-running development worker preserves its checkpoint and resumes after terminal failure',async()=>{
  const f=new Fixture();try{
   const goal=f.goal();await f.runtime.tick();const first=f.runs()[0];
   const artifact=f.checkpoint('Workspace /workspace/train-app: parser implemented and checked; fix the arrival-time test next','timed-out','budget');
   f.advance(180001);await f.runtime.tick();expect(f.runtime.journal.outstanding()?.stopRequested).toBe(false);
-  f.advance(420000);await f.runtime.tick();expect(f.runtime.journal.outstanding()?.stopRequested).toBe(true);expect(f.runtime.journal.outstanding()?.stopConfirmed).toBe(false);
+  f.advance(420000);await f.runtime.tick();expect(f.runtime.journal.outstanding()?.stopRequested).toBe(false);expect(f.runtime.journal.outstanding()?.stopConfirmed).toBe(false);
   f.restart();f.advance(60000);await f.runtime.tick();expect(f.runs()).toHaveLength(1);expect(f.pursuit.currentActor?.runRef).toBe(first.runId);
-  f.finish('cancelled');await f.runtime.tick();expect(f.pursuit.artifactRefs).toContain(artifact.ref);expect(f.pursuit.currentActor).toBeUndefined();
+  f.finish('failed');await f.runtime.tick();expect(f.pursuit.artifactRefs).toContain(artifact.ref);expect(f.pursuit.currentActor).toBeUndefined();
   f.restart();f.advance(60000);await f.runtime.tick();expect(f.runs()).toHaveLength(2);expect(f.pursuit.id).toBe(goal.id);
   expect(String(f.runs()[1].args.prompt)).toContain('/workspace/train-app');expect(String(f.runs()[1].args.prompt)).toContain('fix the arrival-time test next');
  }finally{f.close();}
@@ -929,10 +941,11 @@ for(const mode of ['understand','pursuit'] as const)test(`large directory ${mode
    const run=f.runs().at(-1)!,prompt=String(run.args.prompt),directory=f.runtime.capabilities!;
    const data=JSON.parse(prompt.split(mode==='understand'?'\nContext/data:\n':'\nData:\n').at(-1)!);
    const selectedMode = data.stage === 'development' ? 'development' : data.stage === 'follow-up' ? 'pursuit' : mode === 'understand' ? 'understand' : 'investigation';
-   expect(run.args.tools).toEqual(selectMindTools(directory.tools,identity.moduleId,selectedMode));
+   expect(run.args.tools).toEqual(selectMindTools(directory,identity.moduleId,selectedMode));
    const describedTargets=[...data.capabilities.system.map((t:{target:string})=>t.target),
     ...data.capabilities.modules.flatMap((m:{moduleId:string;tools:{name:string}[]})=>m.tools.map(t=>({moduleId:m.moduleId,tool:t.name})))];
-   expect(describedTargets.map(t=>JSON.stringify(t)).sort()).toEqual((run.args.tools as Parameters<CoreCall>[0][]).map(t=>JSON.stringify(t)).sort());
+   const targetIdentity = (target: Parameters<CoreCall>[0]) => typeof target === 'string' ? target : `${target.moduleId}:${target.tool}`;
+   expect(describedTargets.map(targetIdentity).sort()).toEqual((run.args.tools as Parameters<CoreCall>[0][]).map(targetIdentity).sort());
    expect(run.args.tools).toContain('modules.list');expect(run.args.tools).toContain('modules.describe');expect(run.args.tools).toContain('modules.receipt');
    const serialized=JSON.stringify(data.capabilities);
    expect(serialized).not.toContain('secrets.');expect(serialized).not.toContain('settings.');expect(serialized).not.toContain('installed-qq');

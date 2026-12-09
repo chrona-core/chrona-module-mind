@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { CoreMindStore, coreDigest } from "./core-store";
 import { scopeCovers } from "./core-service";
+import { RESUME_WAIT_REASON } from "./core-pursuit-transition";
 import type { CoreCall } from "./core-execution";
 import type { CoreState, Pursuit } from "./core-types";
 
@@ -42,7 +43,7 @@ function outcome(p: Pursuit) {
 function reason(p: Pursuit, s: CoreState, now: string): string | undefined {
   if (p.suppression && p.suppression.until > now) return p.suppression.reason === "rejected" ? "topic-rejected-30-days" : "repeated-not-useful";
   if (p.paused || p.status === "ended" || !p.goal || p.currentActor?.stopRequested) return "paused-or-withdrawn";
-  if (!p.verification || !["done", "waiting", "active"].includes(p.status) || (!p.artifactRefs.length && !p.nextStep && !p.waitReason)) return "no-verified-outcome";
+  if (!p.verification || p.waitReason === RESUME_WAIT_REASON || !["done", "waiting", "active"].includes(p.status) || (!p.artifactRefs.length && !p.nextStep && !p.waitReason)) return "no-verified-outcome";
   // A verified result can outlive a source gap or consent change. Check current coverage
   // at every dispatch, including retries of an unresolved Notify effect.
   const available = (id: string) => {
@@ -69,6 +70,7 @@ export class CoreNotifications {
   readonly path: string;
   private readonly db: Database;
   private running?: Promise<ReturnType<CoreNotifications["view"]>>;
+  private receiptCursor = "";
   private closed = false;
   constructor(private readonly store: CoreMindStore, private readonly call: CoreCall, private readonly resolveNotify: ResolveNotify) {
     this.path = join(dirname(store.path), CORE_NOTIFICATIONS_FILE);
@@ -153,8 +155,32 @@ export class CoreNotifications {
       console.error(JSON.stringify({ component: "mind-notifications", event: "send_unresolved", key: intent.key, phase, error: error instanceof Error ? error.name : typeof error }));
     }
   }
+  private async reconcileReceipts() {
+    const pending = this.db.query<Intent, [string]>(`SELECT * FROM notification_intents
+      WHERE receipt IS NOT NULL AND (notify_status IS NULL OR notify_status IN ('queued','sending'))
+      ORDER BY key <= ?, key LIMIT 6`).all(this.receiptCursor);
+    for (const intent of pending) {
+      if (this.closed) return;
+      this.receiptCursor = intent.key;
+      try {
+        const result = await this.call({ moduleId: intent.module_id, tool: "receipt-status" }, { key: intent.key, id: intent.receipt }, { timeoutMs: 2000 }) as
+          { id?: unknown; status?: unknown } | null;
+        if (result?.id === null && result.status === "missing") continue;
+        if (!result || result.id !== intent.receipt || typeof result.status !== "string" || !result.status || result.status === "missing")
+          throw new Error("Notify returned an invalid status receipt");
+        this.db.query("UPDATE notification_intents SET notify_status=? WHERE key=? AND receipt=? AND notify_status IS ? AND notify_status IS NOT ?")
+          .run(result.status, intent.key, intent.receipt, intent.notify_status, result.status);
+      } catch (error) {
+        const code = error instanceof Error && "code" in error ? error.code : undefined;
+        console.error(JSON.stringify({ component: "mind-notifications", event: "receipt_status_unavailable", key: intent.key,
+          error: error instanceof Error ? error.name : typeof error, code }));
+      }
+    }
+  }
   private async perform(now: string, liveClock: boolean) {
     const currentTime = () => liveClock ? stamp() : now;
+    if (!this.store.inspect(tx => tx.settings().restoreBlocked)) await this.reconcileReceipts();
+    now = currentTime();
     let state = this.store.read(), time = clock(state, now);
     if (!enabled(state)) return this.view(now);
     const events = this.events();

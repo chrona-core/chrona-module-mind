@@ -26,8 +26,8 @@ function fixture(){
  const call:CoreCall=async(target,args,options)=>{
   calls.push({target,args,key:options?.key});
   if(target==='modules.list')return {items:[{id:author.moduleId,name:'author',status:'active',activeHash:state.authorHash},...(state.baseline?[{id:'calendar-id',name:'calendar',status:'active',activeHash:state.baseline}]:[]),...(state.active?[{id:'calendar-id',name:'calendar',status:'active',activeHash:'d'.repeat(64)}]:[])],nextCursor:null};
-  if(typeof target==='object'&&target.moduleId===author.moduleId&&target.tool==='submit'){
-   expect(options?.expectedTarget).toEqual({moduleId:author.moduleId,hash:author.hash});state.submits++;expect(parseSubmit(args.input)).toEqual({admissionId:input.admissionId,requestKey:input.requestKey,item:{name:input.items[0].name,dir:input.items[0].dir,intent:input.items[0].intent,materialDigest:input.items[0].materialDigest}});expect(options?.key).toBe(input.requestKey);await state.hold?.();if(state.submitError)throw state.submitError;if(state.lost)throw Error('lost reply');return structuredClone(receipt);
+  if(typeof target==='object'&&target.moduleId===author.moduleId&&target.tool==='submit-admitted'){
+   expect(options?.expectedTarget).toEqual({moduleId:author.moduleId,hash:author.hash});state.submits++;expect(parseSubmit(args)).toEqual({admissionId:input.admissionId,requestKey:input.requestKey,item:{name:input.items[0].name,dir:input.items[0].dir,intent:input.items[0].intent,materialDigest:input.items[0].materialDigest}});expect(options?.key).toBe(input.requestKey);await state.hold?.();if(state.submitError)throw state.submitError;if(state.lost)throw Error('lost reply');return structuredClone(receipt);
   }
   if(target==='modules.receipt'){const selector='receiptId'in args?{receiptId:args.receiptId}:{admissionId:args.admissionId,requestKey:args.key};parseReceipt(selector);state.receiptQueries.push(selector);if(state.receiptError)throw state.receiptError;return {...structuredClone(receipt),...(state.badReceipt?{receiptId:'other-receipt'}:{})};}
   throw Error('Unexpected bounded call');
@@ -144,6 +144,62 @@ test('two ledger instances cannot dispatch the same original command twice',asyn
 test('withdrawal during submit cannot resurrect private content from a late reply',async()=>{
  const f=fixture();try{const r=await f.delivery.prepare(f.input,f.worker);await f.stage(r.id);let release!:()=>void;let entered!:()=>void;const started=new Promise<void>(resolve=>entered=resolve);f.state.hold=async()=>{entered();await new Promise<void>(resolve=>release=resolve);};const pending=f.delivery.submit(r.id,owner);await started;expect(f.delivery.withdraw(r.id,owner).cleanup).toContain('deferred');release();const returned=await pending;expect(returned.withdrawn).toBe(true);expect(returned.payload).toBeNull();expect(returned.receipt!.receiptId).toBe('real-receipt');expect(f.state.submits).toBe(1);}finally{f.cleanup();}
 });
+test.each(['pause', 'forget', 'unchanged'] as const)('late Author receipt after %s preserves only the authorized delivery across restart', async operation => {
+ const f = fixture();
+ const entered = Promise.withResolvers<void>();
+ const release = Promise.withResolvers<void>();
+ let pending: ReturnType<CoreDelivery['submit']> | undefined;
+ try {
+  const { id } = await f.delivery.prepare(f.input, f.worker);
+  expect(await f.stage(id)).toBe(1);
+  f.state.hold = () => { entered.resolve(); return release.promise; };
+  pending = f.delivery.submit(id, owner);
+  await Promise.race([entered.promise, pending]);
+  expect(f.state.submits).toBe(1);
+  expect(f.state.receiptQueries).toEqual([]);
+
+  const pursuit = f.service.detail({ kind: 'pursuit', id: f.input.pursuitId }, owner);
+  const withdrawn = operation !== 'unchanged';
+  if (operation === 'pause') {
+   f.service.control({ actionKey: 'pause-during-submit', expectedVisibilityRevision: 0, expectedRevision: pursuit.revision,
+    kind: 'pursuit', id: pursuit.id, operation }, owner);
+  } else if (operation === 'forget') {
+   f.service.forget({ actionKey: 'forget-during-submit', expectedVisibilityRevision: 0,
+    target: { kind: 'evidence', id: pursuit.evidenceRefs[0]! } }, owner);
+  }
+  expect(f.delivery.cleanupWithdrawn()).toEqual({ deferred: withdrawn ? 1 : 0 });
+  expect(f.delivery.detail(id, owner)).toMatchObject({ withdrawn, status: 'submit-unknown', receipt: null,
+   payload: withdrawn ? null : f.input });
+  expect(f.delivery.pendingFor(pursuit.id)).toBe(!withdrawn);
+
+  release.resolve();
+  expect(await pending).toMatchObject({ withdrawn, payload: withdrawn ? null : f.input,
+   receipt: { receiptId: f.receipt.receiptId, admissionId: f.input.admissionId, requestKey: f.input.requestKey, state: 'pending_approval' } });
+  f.reopen();
+  const hooks = deliveryRuntimeHooks(() => f.delivery, () => { throw Error('Stage proof already captured'); });
+  f.receipt.state = 'approved';
+  f.receipt.member.status = 'approved';
+  f.receipt.member.selected = true;
+  f.state.active = true;
+  expect(hooks.cleanupWithdrawn!()).toEqual({ deferred: 0 });
+  await hooks.advanceDeliveries!(() => true);
+  await hooks.advanceDeliveries!(() => true);
+  expect(f.state.submits).toBe(1);
+  expect(f.state.receiptQueries).toEqual([{ receiptId: f.receipt.receiptId }]);
+  expect(f.delivery.detail(id, owner)).toMatchObject({ withdrawn, payload: withdrawn ? null : f.input,
+   receipt: { receiptId: f.receipt.receiptId, state: 'approved', members: [f.receipt.member] } });
+  expect(f.delivery.list({ pursuitId: pursuit.id }, owner).items).toMatchObject([{ id, withdrawn, needsDecision: false }]);
+  expect(f.delivery.pendingFor(pursuit.id)).toBe(false);
+  const current = f.service.detail({ kind: 'pursuit', id: pursuit.id }, owner);
+  expect(current).toMatchObject({ paused: withdrawn, goal: operation === 'forget' ? '' : pursuit.goal,
+   status: operation === 'forget' ? 'ended' : pursuit.status });
+ } finally {
+  release.resolve();
+  await pending;
+  f.cleanup();
+ }
+});
+
 test('a user control arriving during admission verification blocks fresh dispatch but permits original receipt reconciliation',async()=>{
  const f=fixture();try{
   const r=await f.delivery.prepare(f.input,f.worker);await f.stage(r.id);

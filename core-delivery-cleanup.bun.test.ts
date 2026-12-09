@@ -49,7 +49,7 @@ function cleanupFixture(){
   if(target==='modules.admit')return {admissionId:receipt.admissionId,...args};
   if(typeof target==='object'&&target.moduleId===cleanupAuthor.moduleId){
    if(target.tool==='stage')return {name:material.name,dir:material.dir,materialDigest:material.materialDigest};
-   if(target.tool==='submit'){entered.resolve();await dispatch.promise;return structuredClone(receipt);}
+   if(target.tool==='submit-admitted'){entered.resolve();await dispatch.promise;return structuredClone(receipt);}
    if(target.tool==='receipt')return structuredClone(receipt);
   }
   throw Error(`Unexpected cleanup gateway call ${JSON.stringify(target)}`);
@@ -141,7 +141,7 @@ test('pinned SQLite reader defers withdrawal repeatedly; retry clears marker bef
   expect(f.delivery.detail(id,cleanupOwner)).toMatchObject({status:'submit-unknown',receipt:null,cleanup:clean.cleanup});
   expect(f.delivery.cleanupWithdrawn()).toEqual({deferred:0});
   await f.delivery.submit(id,cleanupOwner);
-  const submits=f.calls.filter(c=>typeof c.target==='object'&&c.target.tool==='submit');
+  const submits=f.calls.filter(c=>typeof c.target==='object'&&c.target.tool==='submit-admitted');
   const queries=f.calls.filter(c=>c.target==='modules.receipt');
   expect(submits).toHaveLength(1);expect(submits[0]!.key).toBe(identity.requestKey);
   expect(queries).toEqual([{target:'modules.receipt',args:{admissionId:identity.admissionId,key:identity.requestKey},key:undefined}]);
@@ -193,8 +193,8 @@ for(const outcome of ['resolved','rejected'] as const)for(const pinned of [false
    expect(f.delivery.detail(id,cleanupOwner)).toMatchObject({status:clean.status,receipt:clean.receipt,cleanup:clean.cleanup});
    expect(f.delivery.cleanupWithdrawn()).toEqual({deferred:0});
    await f.delivery.submit(id,cleanupOwner);
-   const submits=f.calls.filter(c=>typeof c.target==='object'&&c.target.tool==='submit');
-   expect(submits).toEqual([{target:{moduleId:cleanupAuthor.moduleId,tool:'submit'},args:{input:{admissionId:input.admissionId,requestKey:input.requestKey,item:{name:input.items[0].name,dir:input.items[0].dir,intent:input.items[0].intent,materialDigest:input.items[0].materialDigest}}},key:input.requestKey}]);
+   const submits=f.calls.filter(c=>typeof c.target==='object'&&c.target.tool==='submit-admitted');
+   expect(submits).toEqual([{target:{moduleId:cleanupAuthor.moduleId,tool:'submit-admitted'},args:{admissionId:input.admissionId,requestKey:input.requestKey,item:{name:input.items[0].name,dir:input.items[0].dir,intent:input.items[0].intent,materialDigest:input.items[0].materialDigest}},key:input.requestKey}]);
    const queries=f.calls.filter(c=>c.target==='modules.receipt');
    expect(queries).toEqual([{target:'modules.receipt',args:outcome==='rejected'?{admissionId:input.admissionId,key:input.requestKey}:{receiptId:f.receipt.receiptId},key:undefined}]);
    expectErased(f.delivery.detail(id,cleanupOwner),identity);

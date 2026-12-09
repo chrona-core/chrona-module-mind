@@ -111,6 +111,39 @@ test('revoking a read grant during directory lookup prevents target execution', 
   } finally { f.close(); }
 });
 
+test('one-time read requests approval after unrelated evidence changes and withdraws it when cited evidence is forgotten', async () => {
+  let key: string | undefined;
+  const withdrawals: string[] = [];
+  const f = await fixture(undefined, false, {
+    async request(requestKey) { key = requestKey; },
+    async status(target, lookupKey) {
+      if (target === 'approvals.request' && key === lookupKey) return { status: 'waiting', output: { approval: 'read-approval' } };
+    },
+    async withdraw(approval) { withdrawals.push(approval); },
+  });
+  try {
+    for (const revision of [1, 2]) {
+      f.service.ingest({ sourceIdentity: 'unrelated-source', epoch: '1', expectedCheckpointRevision: revision - 1,
+        scopeRevision: 1, nextCursor: String(revision), coverage: { complete: true }, capturedAt: now,
+        events: [{ id: `observation-${revision}`, object: { kind: 'message', id: 'unrelated', revision },
+          kind: 'message', actor: 'user', scope: { sessionId: 'unrelated' }, origin: { rootId: 'unrelated' },
+          cursor: String(revision), occurredAt: now, receivedAt: now, scopeRevision: 1 }] }, verifierAccess);
+    }
+    expect(f.store.read().visibilityRevision).toBe(1);
+    const access = { ...workerAccess, execution: { ...workerAccess.execution!, visibilityRevision: 0 } };
+    const input = { ...f.input, adapterId: undefined, applicationTarget: { moduleId: 'trains-real', tool: 'lookup' }, params: { route: 'two' } };
+    const waiting = await f.actions.applicationRead(input, access);
+    expect(waiting).toMatchObject({ status: 'unknown', reason: 'awaiting-read-approval', visibilityRevision: 0 });
+    expect(key).toStartWith('once:');
+
+    f.service.forget({ target: { kind: 'evidence', id: 'e' }, actionKey: 'withdraw-read', expectedVisibilityRevision: 1 }, owner);
+    await f.application.reconcileReadApprovals();
+    expect(withdrawals).toEqual(['read-approval']);
+    expect(f.appCalls).toBe(0);
+    expect(() => f.actions.read(waiting.ref, owner)).toThrow('visibility withdrawn');
+  } finally { f.close(); }
+});
+
 test.each(['approved', 'denied', 'expired', 'paused', 'withdrawn', 'version-changed', 'reply-lost', 'before-dispatch', 'withdrawn-after-dispatch'] as const)(
   'one-time read after Run release and restart: %s', async scenario => {
     const clock = Date.now;

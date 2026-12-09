@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store as ChatStore } from '../chrona-module-chat/state';
+import { Store as ChatStore } from '../chrona-module-chat/engine/channels';
 import { objectId } from '../chrona-module-chat/observations';
 import { CoreMindStore } from './core-store';
 import { CoreMindService } from './core-service';
@@ -156,7 +156,7 @@ class Harness {
   }
   async tool(run: Run, target: Target, args: Record<string, unknown>) {
     expect(run.active).toBe(true);
-    expect(run.args.tools as Target[]).toContainEqual(target);
+    expect(run.args.tools as Target[]).toContainEqual(typeof target === 'string' ? target : expect.objectContaining(target));
     let output: unknown;
     if (typeof target === 'string') output = await this.transport(run.principal)(target, args);
     else if (target.moduleId === mindIdentity.moduleId && target.tool === 'action') {
@@ -199,8 +199,8 @@ describe('acceptance scenarios 12/22: actual Chat feed joined to Mind responsibi
       expect(worker!.args.prompt).toContain(f.pursuit.id);
       expect(worker!.args.prompt).toContain(f.foreground.runId);
       expect(worker!.args.tools).not.toContain('modules.admit');
-      expect(worker!.args.tools).not.toContainEqual({ moduleId: mindIdentity.moduleId, tool: 'delivery' });
-      expect(worker!.args.tools).not.toContainEqual({ moduleId: mindIdentity.moduleId, tool: 'delivery-prepare' });
+      expect(worker!.args.tools).not.toContainEqual(expect.objectContaining({ moduleId: mindIdentity.moduleId, tool: 'delivery' }));
+      expect(worker!.args.tools).not.toContainEqual(expect.objectContaining({ moduleId: mindIdentity.moduleId, tool: 'delivery-prepare' }));
       expect(f.pursuit).toMatchObject({ status: 'waiting', waitFor: 'permission' });
       expect(() => f.runtime.assertProgressStatus(worker!.runId, 'active', undefined)).toThrow('specific remaining blocker');
       expect(() => f.runtime.assertProgressStatus(worker!.runId, 'waiting', 'verification')).not.toThrow();
@@ -325,17 +325,17 @@ describe('acceptance scenarios 12/22: actual Chat feed joined to Mind responsibi
     } finally { f.close(); }
   });
 
-  test('available provider followed by actual failed invocation remains visibly failed with finite retry, never done', async () => {
+  test('[MIND-046] available provider followed by actual failed invocation remains visibly failed with finite retry, never done', async () => {
     const f = new Harness(); try {
       await f.send(); await f.sync(); await f.terminal();
       // Chat stamps its public feed with wall time. Start the controlled runtime
       // clock after those observations, so its no-op watermark covers the feed.
-      f.now = new Date().toISOString();
+      f.now = new Date(Date.now() + 20 * 60_000).toISOString();
       // Consume this feed through a genuine no-op understanding run before the
       // owner creates ongoing work; otherwise discovery is a separate valid run.
       await f.runtime.tick(true);
       const understanding = f.background[0]!;
-      expect(understanding.args.tools as Target[]).toContainEqual({ moduleId: mindIdentity.moduleId, tool: 'pursue' });
+      expect(understanding.args.tools as Target[]).toContainEqual({ moduleId: mindIdentity.moduleId, tool: 'pursue', direct: true });
       Object.assign(understanding, { active: false, ended: true, status: 'finished' });
       await f.runtime.tick(true, false, false);
       f.goal(); await f.runtime.tick(true);

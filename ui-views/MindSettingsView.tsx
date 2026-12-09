@@ -22,7 +22,7 @@ export function MindSettingsView({ context, standaloneSettings, loading, busy, u
     settingsDirty, settingsError, settingsLoading, settingsFeedback, setSettingsFeedback, saveSettings, loadSettings, autoSubmitDescriptionId,
     updateSetting, updateSettingsBatch, settingField, writeRecovery, pendingTool, errorTool, clearWriteError, renderedNotice, notice,
     sourceExpanded, setSourceExpanded, write, applicationsRefresh, sources, contextLoading, contextError, loadUnderstanding }: Props) {
-    const { t, number, message, date } = useMindLocale();
+    const { t, message, date } = useMindLocale();
     const currentMode = activeRunMode(settingsDraft);
     const controlsDisabled = busy || uncertain || settingsLoading;
     const discard = () => {
@@ -60,7 +60,7 @@ export function MindSettingsView({ context, standaloneSettings, loading, busy, u
                         <SettingRow label={t('从获准的已发送内容学习')} description={t('只从你已发送并获准的对话和反馈中整理偏好。')}>
                             <label className="mind-toggle"><input type="checkbox" checked={settingsDraft.learningEnabled === true} onChange={e => updateSetting('learningEnabled', e.target.checked)}/>{t('从获准的已发送内容学习')}</label>
                         </SettingRow>
-                        <SettingRow label={t('允许后台持续推进')} description={t('在预算范围内后台调查问题、跟进目标并核对结果。')}>
+                        <SettingRow label={t('允许后台持续推进')} description={t('在后台调查问题、跟进目标并核对结果。')}>
                             <label className="mind-toggle"><input type="checkbox" checked={settingsDraft.enabled === true} onChange={e => updateSetting('enabled', e.target.checked)}/>{t('允许后台持续推进')}</label>
                         </SettingRow>
                         <SettingRow label={t('自动提交检查通过的候选')} description={t('只提交候选，仍需审批并核对启用和效果。')}>
@@ -93,7 +93,7 @@ export function MindSettingsView({ context, standaloneSettings, loading, busy, u
                     </FieldGroup.Root>
                 </SectionPanel>
 
-                <details className="mind-advanced-settings" open={Boolean(settingsDraft.mainModel || settingsDraft.mainProviderId || typeof settings?.dailyRunLimit === 'number')}>
+                <details className="mind-advanced-settings" open={Boolean(settingsDraft.mainModel || settingsDraft.mainProviderId)}>
                     <summary>{t('模型与后台预算（高级）')}</summary>
                     <SectionPanel title={t('模型与后台预算')} flush>
                         <FieldGroup.Root disabled={controlsDisabled}>
@@ -101,12 +101,7 @@ export function MindSettingsView({ context, standaloneSettings, loading, busy, u
                                 {settingField('mainModel', '主模型（留空使用默认）', 'text')}
                                 <details><summary>{t('指定执行提供方')}</summary>{settingField('mainProviderId', '主 Provider ID（可选）', 'text')}</details>
                             </SettingRow>
-                            <SettingRow label={t('后台预算')} description={t('费用与 token：{0}', text(overview?.budget?.summary, t('未知')))}>
-                                {typeof overview?.budget?.limit === 'number' && <p className="mind-muted">{t('今日后台启动：{0} / {1}；新机会调查：{2} / {3}',
-                                    number(overview.budget.starts), number(overview.budget.limit), number(overview.budget.opportunities), number(overview.budget.opportunityLimit))}</p>}
-                                {typeof settings?.dailyRunLimit === 'number' ? settingField('dailyRunLimit', '每日后台启动上限') : <p className="mind-muted">{t('每日后台启动上限：服务尚未提供可修改的预算。')}</p>}
-                                {typeof settings?.dailyOpportunityLimit === 'number' && settingField('dailyOpportunityLimit', '其中新机会调查上限')}
-                            </SettingRow>
+                            <SettingRow label={t('后台预算')} description={t('费用与 token：{0}', text(overview?.budget?.summary, t('未知')))} />
                         </FieldGroup.Root>
                     </SectionPanel>
                 </details>

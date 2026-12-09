@@ -2,9 +2,9 @@ import {mainModelSelection} from './core-execution';
 import { randomUUID, createHash } from 'node:crypto';
 import { admissionPrompt } from './prompts/admission';
 import { scopeValid, upgradeWait } from './core-service';
-import { CoreExecutionJournal, CoreExecutor, type CoreCall, type Execution } from './core-execution';
+import { CoreExecutionJournal, CoreExecutor, type CoreCall, type Execution, type ExecutionHooks } from './core-execution';
 import { canonical, coreDigest, objectRetractionId, sessionRetractionId, type CoreMindStore } from './core-store';
-import type { CoreAccess, CoreState, Pursuit, Scope } from './core-types';
+import { CoreError, type CoreAccess, type CoreState, type Pursuit, type Scope } from './core-types';
 
 export type AdmissionOperation = 'remember' | 'pursue' | 'control' | 'feedback';
 export type AdmissionIdentity = { moduleId: string; hash: string };
@@ -35,17 +35,16 @@ export type AdmissionReceipt = {
   reason?: string;
 };
 export type AdmissionOptions = {
-  /** Starts owned by the worker and the artifact verifier, counted against the shared daily limit. */
-  otherStarts?: (now: string) => number;
-  /** True while another lane has a prepared, unknown, running, settling, or unreconciled command. */
-  hasActiveRun?: () => boolean;
+  blocksRequest?: (request: Pick<AdmissionRequest, "operation" | "input" | "access">) => boolean;
   executionIdentity?: () => Execution['principal'];
+  selectProvider?: ExecutionHooks['selectProvider'];
 };
 export type AuthorizedApply = (operation: AdmissionOperation, input: Record<string, unknown>, access: CoreAccess) => unknown;
 
 type Snapshot = {
   meta: Pick<CoreState, 'revision' | 'visibilityRevision'>;
   evidence: unknown[];
+  laterConversation?: unknown[];
   checkpoints: unknown[];
   target: unknown;
   related: unknown[];
@@ -71,12 +70,12 @@ type AdmissionRequest = {
 
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const asText = (value: unknown, name: string, max = 8192): string => {
-  if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > max) throw Error(`Invalid ${name}`);
+  if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > max) throw new CoreError('INVALID_INPUT', `Invalid ${name}`);
   return value;
 };
 const textArray = (value: unknown, name: string): string[] => {
   if (!Array.isArray(value) || value.length > 100 || value.some(item => typeof item !== 'string' || !item.trim() || Buffer.byteLength(item) > 2048))
-    throw Error(`Invalid ${name}`);
+    throw new CoreError('INVALID_INPUT', `Invalid ${name}`);
   return [...new Set(value)];
 };
 const scopeCovers = (outer: Scope, inner: Scope) =>
@@ -95,13 +94,13 @@ const terminal = (e: Execution) => e.terminalStatus === 'finished' && e.ended &&
 
 function cloneAccess(access: CoreAccess): CoreAccess {
   if (!isObject(access) || typeof access.subject !== 'string' || !access.subject.trim() ||
-    !['owner', 'application', 'runtime'].includes(access.role as string) || !Array.isArray(access.scopes)) throw Error('Authenticated caller access is required');
+    !['owner', 'application', 'runtime'].includes(access.role as string) || !Array.isArray(access.scopes)) throw new CoreError('FORBIDDEN', 'Authenticated caller access is required');
   const scopes = access.scopes.map(scope => {
-    if (!isObject(scope) || Object.keys(scope).some(key => key !== 'projectId' && key !== 'sessionId')) throw Error('Invalid caller scope');
-    for (const value of Object.values(scope)) if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > 512) throw Error('Invalid caller scope');
+    if (!isObject(scope) || Object.keys(scope).some(key => key !== 'projectId' && key !== 'sessionId')) throw new CoreError('FORBIDDEN', 'Invalid caller scope');
+    for (const value of Object.values(scope)) if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > 512) throw new CoreError('FORBIDDEN', 'Invalid caller scope');
     return structuredClone(scope) as Scope;
   });
-  if (!scopes.length) throw Error('Authenticated caller scope is required');
+  if (!scopes.length) throw new CoreError('FORBIDDEN', 'Authenticated caller scope is required');
   return { subject: access.subject, role: access.role, scopes,
     ...(access.execution ? { execution: structuredClone(access.execution) } : {}) };
 }
@@ -136,10 +135,10 @@ function readable(access: CoreAccess, value: unknown): boolean {
 
 function material(store: Pick<CoreMindStore, 'read'>, operation: AdmissionOperation, input: Record<string, unknown>, access: CoreAccess): Snapshot {
   const state = store.read();
-  if (!state.settings.enabled || state.settings.restoreBlocked) throw Error('Mind is paused or restore is blocked');
+  if (!state.settings.enabled || state.settings.restoreBlocked) throw new CoreError('FORBIDDEN', 'Mind is paused or restore is blocked');
   const refs = operationRefs(operation, input);
   const related = refs.related.map(id => record(state, 'understanding', id));
-  if (related.some(item => !item || !readable(access, item) || isObject(item) && item.status === 'retracted')) throw Error('Referenced understanding is missing or outside caller scope');
+  if (related.some(item => !item || !readable(access, item) || isObject(item) && item.status === 'retracted')) throw new CoreError('NOT_FOUND', 'Referenced understanding is missing or outside caller scope');
   const relatedRefs=related.flatMap(item=>isObject(item)?[...textArray(item.supportingRefs??[],'supporting references'),...textArray(item.opposingRefs??[],'opposing references')]:[]);
   const evidence = [...new Set([...refs.evidence,...relatedRefs])].map(id => record(state, 'evidence', id));
   if (evidence.some(item => {
@@ -148,22 +147,28 @@ function material(store: Pick<CoreMindStore, 'read'>, operation: AdmissionOperat
     const object = isObject(item.object) ? item.object : undefined;
     return !object || state.retractions.some(retraction => retraction.id === objectRetractionId(String(item.sourceIdentity), String(object.kind), String(object.id)) ||
       isObject(item.scope) && typeof item.scope.sessionId === 'string' && retraction.id === sessionRetractionId(item.scope.sessionId));
-  })) throw Error('Evidence is missing, withdrawn, expired or outside caller scope');
+  })) throw new CoreError('NOT_FOUND', 'Evidence is missing, withdrawn, expired or outside caller scope');
   const checkpoints = evidence.map(item => item as Record<string, unknown>).map(item =>
     state.checkpoints.filter(cp => cp.sourceIdentity === item.sourceIdentity && cp.epoch === item.epoch && cp.scopeRevision === item.scopeRevision));
   for (let i = 0; i < evidence.length; i++) {
     const item = evidence[i] as Record<string, unknown>;
     if (item.sourceIdentity !== 'owner' && item.sourceIdentity !== 'mind-owner' && !(checkpoints[i] as unknown[]).some(cp => isObject(cp) && isObject(cp.coverage) && cp.coverage.complete === true))
-      throw Error('Evidence source coverage is incomplete');
+      throw new CoreError('CONFLICT', 'Evidence source coverage is incomplete');
   }
   const target = refs.target ? record(state, refs.target.kind, refs.target.id) : null;
   if (refs.target && (!target || !readable(access, target) || isObject(target) && (target.status === 'retracted' || target.retractedAt)))
-    throw Error('Admission target is missing, withdrawn or outside caller scope');
-  // Poll cursors, timestamps and unrelated records do not change this candidate's authority.
-  // Keep the original visibility revision as metadata; settlement compares the records above.
+    throw new CoreError('NOT_FOUND', 'Admission target is missing, withdrawn or outside caller scope');
+  const citedChat = operation === 'pursue' ? state.evidence.filter(item => refs.evidence.includes(item.id) && item.sourceKind === 'chat') : [];
+  const laterConversation = citedChat.length ? state.evidence.filter(item =>
+    !refs.evidence.includes(item.id) && item.sourceKind === 'chat' && !item.retractedAt && !item.expiredAt && readable(access, item) &&
+    (item.actor === 'user' || item.actor === 'assistant') && citedChat.some(cited => cited.sourceIdentity === item.sourceIdentity &&
+      cited.epoch === item.epoch && cited.scopeRevision === item.scopeRevision && cited.origin.rootId === item.origin.rootId &&
+      Date.parse(item.occurredAt) >= Date.parse(cited.occurredAt))) : [];
+  // A later turn can resolve or narrow the proposed work before the verifier settles.
   const snapshot: Snapshot = { meta: { revision: 0, visibilityRevision: state.visibilityRevision },
-    evidence: structuredClone(evidence), checkpoints: checkpoints.flat().map(cp=>({sourceIdentity:cp.sourceIdentity,epoch:cp.epoch,scopeRevision:cp.scopeRevision,coverage:cp.coverage})), target: structuredClone(target), related: structuredClone(related) };
-  if (Buffer.byteLength(canonical(snapshot)) > 30000) throw Error('Admission evidence exceeds the bounded verifier context');
+    evidence: structuredClone(evidence), ...(laterConversation.length ? { laterConversation: structuredClone(laterConversation) } : {}),
+    checkpoints: checkpoints.flat().map(cp=>({sourceIdentity:cp.sourceIdentity,epoch:cp.epoch,scopeRevision:cp.scopeRevision,coverage:cp.coverage})), target: structuredClone(target), related: structuredClone(related) };
+  if (Buffer.byteLength(canonical(snapshot)) > 30000) throw new CoreError('INVALID_INPUT', 'Admission evidence exceeds the bounded verifier context');
   return snapshot;
 }
 
@@ -194,13 +199,14 @@ export class CoreAdmission {
       CREATE TABLE IF NOT EXISTS admission_verdicts(request_id TEXT NOT NULL, run_id TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(request_id, run_id));`);
     this.executor = new CoreExecutor(this.journal, call, {
       identity: options.executionIdentity ?? self,
+      selectProvider: options.selectProvider,
       current: execution => this.currentExecution(execution),
       settle: async execution => this.settle(execution),
     });
   }
   private get(id: string): AdmissionRequest {
     const row = this.journal.db.query('SELECT json FROM admission_requests WHERE id=?').get(id) as { json: string } | null;
-    if (!row) throw Error('Admission request not found');
+    if (!row) throw new CoreError('NOT_FOUND', 'Admission request not found');
     return JSON.parse(row.json) as AdmissionRequest;
   }
   private save(request: AdmissionRequest) {
@@ -210,18 +216,18 @@ export class CoreAdmission {
   private requests() { return this.journal.db.query('SELECT json FROM admission_requests ORDER BY created_at,id').all().map(row => JSON.parse((row as { json: string }).json) as AdmissionRequest); }
   private currentExecution(execution: Execution) {
     const request = this.get(execution.subject);
-    return request.status === 'pending' && current(this.store, request) && !this.options.hasActiveRun?.();
+    return request.status === 'pending' && current(this.store, request);
   }
   enqueue(operation: AdmissionOperation, value: unknown, suppliedAccess: CoreAccess, now = new Date().toISOString()): AdmissionReceipt {
-    if (this.closed) throw Error('Admission is closed');
-    if (!['remember', 'pursue', 'control', 'feedback'].includes(operation)) throw Error('Unsupported semantic admission operation');
-    if (!isObject(value) || Buffer.byteLength(canonical(value)) > 24000) throw Error('Bounded semantic input is required');
+    if (this.closed) throw new CoreError('CONFLICT', 'Admission is closed');
+    if (!['remember', 'pursue', 'control', 'feedback'].includes(operation)) throw new CoreError('INVALID_INPUT', 'Unsupported semantic admission operation');
+    if (!isObject(value) || Buffer.byteLength(canonical(value)) > 24000) throw new CoreError('INVALID_INPUT', 'Bounded semantic input is required');
     const access = cloneAccess(suppliedAccess);
-    if (access.role === 'owner') throw Error('Owner operations do not need semantic admission');
+    if (access.role === 'owner') throw new CoreError('FORBIDDEN', 'Owner operations do not need semantic admission');
     const input = structuredClone(value);
-    if(typeof input.actionKey!=='string'||!input.actionKey.trim()||input.actionKey.length>512)throw Error('Stable action key is required');
+    if(typeof input.actionKey!=='string'||!input.actionKey.trim()||input.actionKey.length>512)throw new CoreError('INVALID_INPUT', 'Stable action key is required');
     const prior=this.requests().find(r=>r.operation===operation&&r.access.subject===access.subject&&r.input.actionKey===input.actionKey);
-    if(prior){if((prior.originalInputDigest??prior.candidateDigest)!==coreDigest({operation,input}))throw Error('Same action key cannot change the semantic candidate');return this.receipt(prior);}
+    if(prior){if((prior.originalInputDigest??prior.candidateDigest)!==coreDigest({operation,input}))throw new CoreError('CONFLICT', 'Same action key cannot change the semantic candidate');return this.receipt(prior);}
     // Reject malformed scope before spending an independent verifier run; the same validator guards application.
     if(operation!=='control'||input.scope!==undefined)scopeValid(input.scope);
     const snapshot = material(this.store, operation, input, access);
@@ -230,7 +236,7 @@ export class CoreAdmission {
       // The service trust guard deliberately binds this marker to the original mutation only;
       // revision, target and source guards remain separate and are checked before applying.
       candidateDigest: coreDigest({ operation, input }),
-      targetDigest: digest(snapshot.target), sourceDigest: digest({ evidence: snapshot.evidence, checkpoints: snapshot.checkpoints }), snapshot, status: 'pending' };
+      targetDigest: digest(snapshot.target), sourceDigest: digest({ evidence: snapshot.evidence, checkpoints: snapshot.checkpoints, laterConversation: snapshot.laterConversation }), snapshot, status: 'pending' };
     if (operation === 'pursue' && access.role === 'runtime' && access.execution?.actor === 'mind' &&
         input.reason === 'improvement' && input.id === undefined && input.nextStep === undefined && input.nextStage === undefined && input.expectedRevision === 0 &&
         input.expectedVisibilityRevision === snapshot.meta.visibilityRevision && access.execution.visibilityRevision === snapshot.meta.visibilityRevision &&
@@ -248,6 +254,16 @@ export class CoreAdmission {
     return this.requests().filter(request => received.has(request.id) || request.access.execution?.runRef === runId).map(request => request.status);
   }
   pending() { return this.requests().filter(request => request.status === 'pending').map(request => this.receipt(request)); }
+  pendingTargetsAndEvidence() {
+    const targets = new Set<string>(), evidence = new Set<string>();
+    for (const request of this.requests()) {
+      if (request.status !== 'pending' || !current(this.store, request)) continue;
+      const { target } = request.snapshot;
+      if (isObject(target) && typeof target.id === 'string') targets.add(target.id);
+      for (const item of request.snapshot.evidence) if (isObject(item) && typeof item.id === 'string') evidence.add(item.id);
+    }
+    return { targets, evidence };
+  }
   view(id: string): AdmissionReceipt & { targetDigest: string; sourceDigest: string; snapshot?: Snapshot; verdict?: AdmissionRequest['verdict'] } {
     const request = this.get(id); return { ...this.receipt(request), candidateDigest: request.candidateDigest, targetDigest: request.targetDigest, sourceDigest: request.sourceDigest,
       ...(request.status === 'pending' ? { snapshot: structuredClone(request.snapshot) } : {}), ...(request.verdict ? { verdict: structuredClone(request.verdict) } : {}) };
@@ -274,32 +290,36 @@ export class CoreAdmission {
       request.input = input; request.snapshot = snapshot;
       request.candidateDigest = coreDigest({ operation: request.operation, input });
       request.targetDigest = digest(snapshot.target);
-      request.sourceDigest = digest({ evidence: snapshot.evidence, checkpoints: snapshot.checkpoints });
+      request.sourceDigest = digest({ evidence: snapshot.evidence, checkpoints: snapshot.checkpoints, laterConversation: snapshot.laterConversation });
       this.save(request);
     }
   }
   outstanding() { return this.journal.outstanding(); }
   verdict(input: AdmissionVerdictInput, binding: AdmissionCaller): AdmissionVerdictReceipt {
-    if (isObject(input) && !('requestId' in (input as Record<string, unknown>))) {
+    if (!isObject(input) || !['accepted', 'rejected'].includes(input.decision) || typeof input.reason !== 'string' || input.reason.length > 8192)
+      throw new CoreError('INVALID_INPUT', 'Invalid admission verdict: expected decision accepted or rejected, and a reason string');
+    if (!('requestId' in (input as Record<string, unknown>))) {
       const execution = this.outstanding();
-      if (!execution || execution.runId !== binding.runId) throw Error('Admission verifier run mismatch');
+      if (!execution || execution.runId !== binding.runId) throw new CoreError('FORBIDDEN', 'Admission verifier run mismatch');
       const request = this.get(execution.subject);
       input = { requestId: request.id, candidateDigest: request.candidateDigest, targetDigest: request.targetDigest, sourceDigest: request.sourceDigest, ...input };
     }
-    if (!isObject(input) || typeof input.requestId !== 'string' || typeof input.candidateDigest !== 'string' ||
-      typeof input.targetDigest !== 'string' || typeof input.sourceDigest !== 'string' || !['accepted', 'rejected'].includes(input.decision) ||
-      typeof input.reason !== 'string' || input.reason.length > 8192) throw Error('Invalid admission verdict');
-    const request = this.get(input.requestId), execution = this.journal.get(request.executionId ?? request.id), identity = this.self();
-    if (binding.moduleId !== identity.moduleId || binding.hash !== identity.hash || !binding.runId ||
+    if (typeof input.requestId !== 'string' || typeof input.candidateDigest !== 'string' ||
+      typeof input.targetDigest !== 'string' || typeof input.sourceDigest !== 'string')
+      throw new CoreError('INVALID_INPUT', 'Invalid admission verdict: expected request ID and snapshot digests');
+    const request = this.get(input.requestId), identity = this.self();
+    const execution = request.executionId ? this.journal.get(request.executionId) : this.journal.find(request.id);
+    if (!execution || binding.moduleId !== identity.moduleId || binding.hash !== identity.hash || !binding.runId ||
       binding.runId === request.access.execution?.runRef || execution.settled || execution.stopRequested || !current(this.store, request))
-      throw Error('Admission verdict requires the actual independent verifier caller/run');
-    if (execution.runId ? execution.runId !== binding.runId : execution.status !== 'unknown') throw Error('Admission verifier run mismatch');
+      throw new CoreError('FORBIDDEN', 'Admission verdict requires the actual independent verifier caller/run');
+    if (execution.runId ? execution.runId !== binding.runId : execution.status !== 'unknown')
+      throw new CoreError('FORBIDDEN', 'Admission verifier run mismatch');
     if (input.candidateDigest !== request.candidateDigest || input.targetDigest !== request.targetDigest || input.sourceDigest !== request.sourceDigest)
-      throw Error('Admission verdict does not match exact candidate, target and source snapshots');
+      throw new CoreError('INVALID_INPUT', 'Admission verdict does not match exact candidate, target and source snapshots');
     const existing = this.journal.db.query('SELECT json FROM admission_verdicts WHERE request_id=? AND run_id=?').get(request.id, binding.runId) as { json: string } | null;
     if (existing) {
       const saved = JSON.parse(existing.json) as { input: AdmissionVerdictInput; receipt: AdmissionVerdictReceipt; binding: AdmissionCaller };
-      if (!same(saved.input, input) || !same(saved.binding, binding)) throw Error('Admission verdict cannot change');
+      if (!same(saved.input, input) || !same(saved.binding, binding)) throw new CoreError('CONFLICT', 'Admission verdict cannot change');
       return saved.receipt;
     }
     const receipt: AdmissionVerdictReceipt = { receipt: randomUUID(), requestId: request.id, candidateDigest: request.candidateDigest,
@@ -309,24 +329,21 @@ export class CoreAdmission {
     return receipt;
   }
   private prepare(request: AdmissionRequest, now: string) {
-    if (this.options.hasActiveRun?.()) return;
-    const starts = this.options.otherStarts?.(now) ?? 0;
-    const admissionStarts = this.journal.all().filter(execution => execution.createdAt.slice(0, 10) === now.slice(0, 10)).length;
-    if (!Number.isSafeInteger(starts) || starts < 0 || starts + admissionStarts >= 24) return;
     const identity = this.self();
     const prompt = this.prompt(request);
     const execution = this.journal.prepare({ purpose: 'understand', subject: request.id, revision: request.snapshot.meta.revision,
-      visibilityRevision: request.snapshot.meta.visibilityRevision, principal: identity, tools: [{ moduleId: identity.moduleId, tool: 'admission-verdict', direct: true }], prompt }, now, 24 - starts);
+      visibilityRevision: request.snapshot.meta.visibilityRevision, principal: identity, tools: [{ moduleId: identity.moduleId, tool: 'admission-verdict', direct: true }], prompt }, now);
     request.executionId = execution.id; this.save(request);
   }
   private prompt(request: AdmissionRequest) {
     return admissionPrompt({ operation: request.operation,
-      target: request.snapshot.target, related: request.snapshot.related, evidence: request.snapshot.evidence, checkpoints: request.snapshot.checkpoints, input: request.input });
+      target: request.snapshot.target, related: request.snapshot.related, evidence: request.snapshot.evidence, laterConversation: request.snapshot.laterConversation, checkpoints: request.snapshot.checkpoints, input: request.input });
   }
   async tick(now = new Date().toISOString()) {
-    if (this.closed || this.options.hasActiveRun?.()) return;
+    if (this.closed) return;
     if(this.outstanding()){await this.executor.reconcile(now);return;}
-    const request = this.requests().find(item => item.status === 'pending' && !item.executionId);
+    const request = this.requests().find(item => item.status === 'pending' && !item.executionId &&
+      !this.options.blocksRequest?.(item));
     if (request && current(this.store, request)) {
       try { this.prepare(request, now); }
       catch (error) {

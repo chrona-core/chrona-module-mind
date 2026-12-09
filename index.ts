@@ -18,7 +18,7 @@ import {CoreNotifications} from './core-notifications';
 import { syncFollowUps } from './core-follow-up';
 import {CoreRecovery} from './core-recovery';
 import {CoreError,type CoreAccess,type ContextInput} from './core-types';
-import type {CoreCall} from './core-execution';
+import {automaticProviderSelection,type CoreCall} from './core-execution';
 const store=new CoreMindStore(chrona.paths.data),service=new CoreMindService(store);
 let application:CoreApplication|undefined;
 const applicationAdapter=()=>application??=new CoreApplication(chrona.paths.data,service,rawCall,self().moduleId,
@@ -40,7 +40,7 @@ const recovery=new CoreRecovery(chrona.paths.data,store,service);
 const applicationObservations = new ApplicationObservations(store, service);
 const notifications=new CoreNotifications(store,rawCall,()=>chrona.dependencies['notify']);
 const self=()=>chrona.self;
-const runtime:CoreRuntime=new CoreRuntime(store,service,rawCall,self,actions,undefined,{...deliveryRuntimeHooks(()=>delivery,()=>proof),reviewedReads:(moduleId,hash)=>applicationAdapter().reviewedReads(moduleId,hash),readApprovals:id=>applicationAdapter().readApprovals(id,RUNTIME_ACCESS)},self);
+const runtime:CoreRuntime=new CoreRuntime(store,service,rawCall,self,actions,undefined,{...deliveryRuntimeHooks(()=>delivery,()=>proof),selectProvider:automaticProviderSelection(rawCall),reviewedReads:(moduleId,hash)=>applicationAdapter().reviewedReads(moduleId,hash),readApprovals:id=>applicationAdapter().readApprovals(id,RUNTIME_ACCESS)},self);
 const proof=new CoreDeliveryAdmission(chrona.paths.data,runtime.journal);
 const delivery:CoreDelivery=new CoreDelivery(chrona.paths.data,service,rawCall,{worker:runRef=>runtime.journal.all().find(e=>e.runId===runRef),verifyAdmission:async r=>proof.verify(r),assertMaySubmit:pursuitId=>{if(runtime.pendingControl(pursuitId))throw new ModelError('conflict','A pending user control holds delivery submission');}});
 const observe:CoreCall=(target,args,options)=>runtime.observe(target,args,options,typeof target==='object'&&target.tool==='observation-scope'?'source-control':'source-data');
@@ -60,8 +60,8 @@ async function directoryRows(call:CoreCall){
  }
  throw Error('Module directory exceeds pagination bound');
 }
-async function verifyObservationSource(caller: Extract<Caller, {kind:'module'}>, structured: boolean) {
- const inventory=structured&&applicationObservations.needsInventory(caller.moduleId,caller.hash);
+async function verifyObservationSource(caller: Extract<Caller, {kind:'module'}>) {
+ const inventory=applicationObservations.needsInventory(caller.moduleId,caller.hash);
  const info=await rawCall('modules.describe',{moduleId:caller.moduleId,...(inventory?{observationInventory:true}:{})});
  if(!object(info)||info.status!=='active'||info.name!==caller.module||info.activeHash!==caller.hash)
   throw new ModelError('conflict','Observation source is not the active application version');
@@ -81,10 +81,12 @@ function access(caller:Caller|undefined,tool:string,executionRunId?:string):Core
  throw new ModelError('forbidden','Mind requires a real owner or approved application caller');
 }
 const object=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
+function omitEmptyStrings(args:Record<string,unknown>,...fields:string[]) {
+ for(const field of fields)if(args[field]==='')delete args[field];
+}
 const findingInput=z.object({recordOnly:z.literal(true),askInOrigin:z.boolean().optional(),actionKey:z.string().min(1).max(512),expectedVisibilityRevision:z.number().int().nonnegative(),
  semanticKey:z.string().min(1).max(512),goal:z.string().min(1).max(8192),completionCriteria:z.array(z.string().min(1).max(8192)).min(1).max(30),
  scope:z.object({projectId:z.string().optional(),sessionId:z.string().optional()}).strict(),evidenceRefs:z.array(z.string().min(1).max(512)).min(1).max(100)}).strict();
-function input(args:Record<string,unknown>){if(typeof args.input!=='string')throw new ModelError('invalid','Expected input JSON');const value=JSON.parse(args.input) as unknown;if(!object(value))throw new ModelError('invalid','Expected a JSON object');return value;}
 function contextInput(args:Record<string,unknown>):ContextInput{
  const scope=typeof args.scope==='string'?{sessionId:args.scope}:object(args.scope)?args.scope:{};
  return {scope,...(args.includeEvidence===true?{includeEvidence:true}:{}),...(typeof args.query==='string'?{query:args.query}:{}),...(typeof args.limit==='number'?{limit:args.limit}:{}),...(typeof args.maxBytes==='number'?{maxBytes:args.maxBytes}:{})};
@@ -103,13 +105,14 @@ function workbenchStamp() {
   approval:status==='active'&&!paused?applicationAdapter().readApprovals(id,RUNTIME_ACCESS).at(-1):undefined}));
  const today=coreDigest([work,state.actions.map(({id,outcome,originalReceiptRef})=>({id,outcome,originalReceiptRef})),state.candidates.filter(c=>c.state==='applied').map(({id,revision,updatedAt})=>({id,revision,updatedAt})),
   delivery.changeStamp()]);
- return {today,overview:coreDigest([today,state.visibility,state.understandings.map(u=>[u.id,u.revision]),state.checkpoints,state.settings.revision])};
+ const coverage=state.checkpoints.map(({sourceIdentity,epoch,scopeRevision,coverage})=>[sourceIdentity,epoch,scopeRevision,coverage.complete,coverage.gap??null]);
+ return {today,overview:coreDigest([today,state.visibility,state.understandings.map(u=>[u.id,u.revision]),coverage,state.settings.revision,applicationAdapter().changeStamp()])};
 }
 type WorkbenchStamp = ReturnType<typeof workbenchStamp>;
 let publishedWorkbench: WorkbenchStamp|undefined;
 let pendingWorkbench: WorkbenchStamp|undefined;
+let workbenchPublishTimer: ReturnType<typeof setTimeout>|undefined;
 let publishingWorkbench=false;
-let workbenchChange=0;
 async function flushWorkbench() {
  if(publishingWorkbench)return;
  publishingWorkbench=true;
@@ -122,15 +125,21 @@ async function flushWorkbench() {
   }
  }finally{publishingWorkbench=false;}
 }
-function publishWorkbenchChanges(changed=false) {
+function publishWorkbenchChanges() {
  if(closed||!chrona.dependencies.web)return;
  try{
-  if(changed)workbenchChange++;
   const next=workbenchStamp();
-  next.overview+=`:${workbenchChange}`;
   if(!publishedWorkbench)publishedWorkbench=next;
-  if(next.overview!==(pendingWorkbench??publishedWorkbench).overview)pendingWorkbench=next;
-  if(pendingWorkbench)void flushWorkbench();
+  if(next.overview!==(pendingWorkbench??publishedWorkbench).overview){
+   pendingWorkbench=publishingWorkbench||next.overview!==publishedWorkbench.overview?next:undefined;
+  }
+  if(pendingWorkbench&&!publishingWorkbench&&workbenchPublishTimer===undefined){
+   // Let the SDK reply to the incoming Web call before publishing back to Web.
+   workbenchPublishTimer=setTimeout(()=>{
+    workbenchPublishTimer=undefined;
+    if(!closed)void flushWorkbench();
+   },0);
+  }
  }catch(error){log('web_publish_failed',error);}
 }
 async function register(){
@@ -172,18 +181,28 @@ async function background(manual=false){
 }
 on('tool',async event=>{
  try{
+  if(event.id==='before-agent-start'){
+   const {sourceModuleId,conversationId,text,epoch,scopeRevision}=event.args;
+   if(event.caller?.kind!=='kernel'||typeof sourceModuleId!=='string'||sourceModuleId!==chrona.dependencies.chat||typeof conversationId!=='string'||typeof text!=='string'||typeof epoch!=='string'||typeof scopeRevision!=='number')
+    throw new ModelError('forbidden','Mind hook requires a verified Chat turn');
+   const references=store.inspect(tx=>tx.turnReferences(conversationId,sourceModuleId,text,{epoch,scopeRevision}));
+   return {result:references.length?{reference:references.join('\n\n')}:{} };
+  }
   if(!tools.has(event.id))throw new ModelError('invalid','Unknown Mind tool');
   recovery.guard();const a=event.args,who=['task-view','task-control'].includes(event.id)?taskOwnerAccess(event.caller,event.call?.chain,chrona.dependencies):access(event.caller,event.id,event.call?.executionRunId);let result:unknown;
   if(store.inspect(tx=>tx.settings().restoreBlocked)&&who.role!=='owner'&&['context','updates','detail','artifact','overview'].includes(event.id))throw new CoreError('RESTORE_BLOCKED','Restored memory is unavailable until owner review');
-  const command=(event.id==='applications'||event.id==='delivery')&&a.input!==undefined?input(a):undefined;
+  const command=event.id==='applications'||event.id==='delivery'?a:undefined;
   const changesWorkbench=['task-control','remember','pursue','control','feedback','forget','admission-verdict','verdict','observe','organized','progress','delivery-prepare','action'].includes(event.id)||
-   event.id==='recovery'&&a.input!==undefined||event.id==='settings'&&a.patch!==undefined||
-   command!==undefined&&!['list','detail'].includes(String(command.operation));
+   event.id==='recovery'&&a.decision!==undefined||event.id==='settings'&&a.patch!==undefined||
+   command?.operation!==undefined&&!['list','detail','tools'].includes(String(command.operation));
   if(changesWorkbench&&!publishedWorkbench)publishWorkbenchChanges();
   switch(event.id){
-   case 'context':result=service.context(contextInput(a),who);break;
+   case 'context':{
+    if(object(a.scope))omitEmptyStrings(a.scope,'projectId','sessionId');
+    result=service.context(contextInput(a),who);break;
+   }
    case 'task-view':result=taskView.view(a as {id?:string;artifactRef?:string},who);break;
-   case 'task-control':result=taskView.control(input(a) as never,who);await runtime.executor.reconcile();break;
+   case 'task-control':result=taskView.control(a as never,who);await runtime.executor.reconcile();break;
    case 'updates':{
     if(event.caller?.kind!=='module'||event.caller.moduleId!==chrona.dependencies['chat'])throw new ModelError('forbidden','Only the bound Chat application may read its conversation updates');
     result=service.conversationUpdates(event.caller.moduleId,String(a.conversationId??''),who,{epoch:a.epoch,scopeRevision:a.scopeRevision});break;
@@ -198,7 +217,7 @@ on('tool',async event=>{
     return {result:{allowed:!!origin&&typeof origin==='object'&&'moduleId' in origin&&origin.moduleId===source&&'admission' in origin&&origin.admission===route?.sourceAdmission&&service.followUpRoute(key,session,reply)?.sourceAdmission===route.sourceAdmission}};
    }
    case 'overview':{
-    const overview=service.overview({limit:typeof a.limit==='number'?a.limit:50,...(typeof a.after==='string'?{after:a.after}:{})},who);
+    const overview=service.overview({limit:typeof a.limit==='number'?a.limit:50,...(typeof a.after==='string'&&a.after!==''?{after:a.after}:{})},who);
     const state=store.read();
     const items=event.caller?.kind==='module'&&event.caller.moduleId===chrona.dependencies['web'] ? overview.items.map(item=>{
      if(!('goal'in item))return item;
@@ -207,7 +226,8 @@ on('tool',async event=>{
      return {...item,summary:latestTaskProgress(state,item)?.summary,
       ...(awaitingRead?{needsDecision:true,waitReason:'等待批准此次应用读取。'}:{})};
     }) : overview.items;
-    result={...overview,items,health:{...runtime.view(),applicationObservations:applicationObservations.view()},notifications:notifications.view(),budget:runtime.view().budget,sources:state.checkpoints,deliveries:who.role==='owner'?delivery.list({limit:50},who).items:[],applications:runtime.capabilities?.modules.map(m=>({id:m.id,name:m.name,activeHash:m.activeHash??null}))??[],autonomousPublishing:runtime.view().autonomousPublishing,recovery:recovery.status()};break;
+    const health=runtime.view();
+    result={...overview,items,health:{...health,applicationObservations:applicationObservations.view()},notifications:notifications.view(),budget:health.budget,sources:state.checkpoints,deliveries:who.role==='owner'?delivery.list({limit:50},who).items:[],applications:runtime.capabilities?.modules.map(m=>({id:m.id,name:m.name,activeHash:m.activeHash??null}))??[],autonomousPublishing:health.autonomousPublishing,recovery:recovery.status()};break;
    }
    case 'detail':{
     const id=String(a.id??''),state=store.read();
@@ -223,13 +243,22 @@ on('tool',async event=>{
      ...(kind==='pursuit'?{readApprovals:applicationAdapter().readApprovals(id,who)}:{})};
     break;
    }
-   case 'recovery':{result=a.input===undefined?recovery.status():recovery.review(input(a) as never,who);break;}
+   case 'recovery':{result=Object.keys(a).length?recovery.review(a as never,who):recovery.status();break;}
    case 'settings':{
     if(a.patch===undefined)result=service.settings(undefined,who);
-    else {const patch=JSON.parse(String(a.patch)) as unknown;if(!object(patch))throw new ModelError('invalid','Settings patch must be an object');const state=store.read();result=service.settings({expectedRevision:Number(a.revision),expectedVisibilityRevision:state.visibilityRevision,actionKey:`settings:${coreDigest([who.subject,a.revision,patch])}`,patch},who);await runtime.executor.reconcile();}break;
+    else {
+     const {patch,revision}=a;
+     if(!object(patch)||typeof revision!=='number')throw new ModelError('invalid','A settings patch object and current revision are required');
+     const state=store.read();result=service.settings({expectedRevision:revision,expectedVisibilityRevision:state.visibilityRevision,actionKey:`settings:${coreDigest([who.subject,revision,patch])}`,patch},who);await runtime.executor.reconcile();
+    }break;
    }
    case 'remember':case 'pursue':case 'control':case 'feedback':{
-    const mutation=input(a);
+    const mutation=a;
+    if(object(mutation.scope))omitEmptyStrings(mutation.scope,'projectId','sessionId');
+    if(event.id==='remember'||event.id==='pursue'){
+     if(mutation.expectedRevision===0)omitEmptyStrings(mutation,'id');
+     omitEmptyStrings(mutation,event.id==='remember'?'expiresAt':'nextStep');
+    }
     if(event.id==='pursue'&&mutation.recordOnly===true){
      const run=runtime.journal.outstanding();
      if(run?.purpose!=='understand'||!who.execution||run.runId!==who.execution.runRef)
@@ -244,22 +273,22 @@ on('tool',async event=>{
     if(event.id==='control')await runtime.executor.reconcile();break;
    }
    case 'forget':{
-    const forgotten=service.forget(input(a) as never,who);runtime.cleanupWithdrawn();await runtime.executor.reconcile();const cleanup=runtime.cleanupWithdrawn(),applicationCleanup=cleanup.application;
+    const forgotten=service.forget(a as never,who);runtime.cleanupWithdrawn();await runtime.executor.reconcile();const cleanup=runtime.cleanupWithdrawn(),applicationCleanup=cleanup.application;
     const deferred=cleanup.deferred;
     result={...forgotten,value:{...forgotten.value,cleanup:{...forgotten.value?.cleanup,mind:deferred?'deferred-original-command':applicationCleanup?.checkpoint==='busy'?'deferred-checkpoint':'complete',deferredCommands:deferred,...(applicationCleanup?{application:applicationCleanup}:{}),...(cleanup.delivery?{delivery:cleanup.delivery}:{})}}};break;
    }
-   case 'admission-verdict':{if(event.caller?.kind!=='module'||event.caller.moduleId!==self().moduleId||event.caller.hash!==self().hash||!event.call?.executionRunId)throw new ModelError('forbidden','Kernel-bound independent semantic verifier required');result=runtime.admission.verdict(input(a) as never,{...event.caller,runId:event.call.executionRunId});break;}
-   case 'verdict':{if(event.caller?.kind!=='module'||event.caller.moduleId!==self().moduleId||event.caller.hash!==self().hash)throw new ModelError('forbidden','Independent verifier identity required');if(!event.call?.executionRunId)throw new ModelError('forbidden','Kernel-bound verifier run required');result=runtime.verdict(input(a) as never,{...event.caller,runId:event.call.executionRunId});break;}
+   case 'admission-verdict':{if(event.caller?.kind!=='module'||event.caller.moduleId!==self().moduleId||event.caller.hash!==self().hash||!event.call?.executionRunId)throw new ModelError('forbidden','Kernel-bound independent semantic verifier required');result=runtime.admission.verdict(a as never,{...event.caller,runId:event.call.executionRunId});break;}
+   case 'verdict':{if(event.caller?.kind!=='module'||event.caller.moduleId!==self().moduleId||event.caller.hash!==self().hash)throw new ModelError('forbidden','Independent verifier identity required');if(!event.call?.executionRunId)throw new ModelError('forbidden','Kernel-bound verifier run required');result=runtime.verdict(a as never,{...event.caller,runId:event.call.executionRunId});break;}
    case 'observe':{
     if(event.caller?.kind!=='module'||event.caller.moduleId===self().moduleId)throw new ModelError('forbidden','A source application caller is required');
-    const structured=a.report!==undefined;
-    await verifyObservationSource(event.caller,structured);
-    result=applicationObservations.receive(event.caller,a.report??a.input,structured);break;
+    await verifyObservationSource(event.caller);
+    result=applicationObservations.receive(event.caller,a.report);break;
    }
-   case 'organized':{if(!who.execution||event.caller?.kind!=='module'||!event.call?.executionRunId)throw new ModelError('forbidden','Bound organizer required');result=runtime.organizer.result(input(a),event.call.executionRunId);break;}
+   case 'organized':{if(!who.execution||event.caller?.kind!=='module'||!event.call?.executionRunId)throw new ModelError('forbidden','Bound organizer required');result=runtime.organizer.result(a,event.call.executionRunId);break;}
    case 'progress':{
     await runtime.bindResponsibility();
-    const progress=input(a),runId=event.call?.executionRunId;
+    const progress=a,runId=event.call?.executionRunId;
+    omitEmptyStrings(progress,'wakeOnResultOf','nextCheckAt','wakeOnCapability','originalReceiptRef','uncertainty','nextStep','waitReason');
     if (progress.nextCheckAt !== undefined && typeof progress.originalReceiptRef === 'string' &&
       progress.originalReceiptRef.startsWith('mind-application:') && applicationAdapter().readReceipt(progress.originalReceiptRef, who).adapterId.startsWith('once:'))
      throw new CoreError('INVALID_INPUT','定时复查需要已有的读取授权。单次批准的结果可以作为证据。');
@@ -268,14 +297,18 @@ on('tool',async event=>{
     result=service.progress(runtime.workerMutation(progress,runId) as never,caller);break;
    }
    case 'applications':{
-    const mutation=command??{operation:'list'};
-    if(who.role!=='owner'&&!who.execution)throw new ModelError('forbidden','Only the owner or current bound Mind worker may list reviewed applications');
-    if(mutation.operation==='list')result=await applicationAdapter().list(who);
-    else {
+    const mutation=a;
+    const operation=mutation.operation??'list';
+    if(who.role!=='owner'&&!who.execution)throw new ModelError('forbidden','Only the owner or current bound Mind worker may inspect applications');
+    if(operation==='list')result=await applicationAdapter().list(who);
+    else if(operation==='tools'){
+     if(typeof mutation.moduleId!=='string'||!mutation.moduleId.trim()||mutation.moduleId.length>512)throw new ModelError('invalid','Expected an exact application moduleId');
+     result=await applicationAdapter().readOnlyTools(mutation.moduleId);
+    }else {
      if(who.role!=='owner')throw new ModelError('forbidden','Only the owner may configure reviewed application actions');
-     if(mutation.operation==='grant')result=await applicationAdapter().grant(mutation as never,who);
-     else if(mutation.operation==='revoke')result=applicationAdapter().revoke(String(mutation.adapterId??''),who);
-     else throw new ModelError('invalid','Expected applications operation list, grant or revoke');
+     if(operation==='grant')result=await applicationAdapter().grant(mutation as never,who);
+     else if(operation==='revoke')result=applicationAdapter().revoke(String(mutation.adapterId??''),who);
+     else throw new ModelError('invalid','Expected applications operation list, tools, grant or revoke');
     }break;
    }
    case 'delivery-prepare':{
@@ -301,7 +334,10 @@ on('tool',async event=>{
     if(who.role!=='owner')throw new ModelError('forbidden','Only the actual owner coordinator may inspect or submit delivery');
      const allowed=operation==='list'?['limit','after','pursuitId']:['id'];
     if(Object.keys(parameters).some(key=>!allowed.includes(key)))throw new ModelError('invalid','Unexpected delivery fields');
-    if(operation==='list')result=delivery.list(parameters as never,who);
+    if(operation==='list'){
+     omitEmptyStrings(parameters,'after');
+     result=delivery.list(parameters as never,who);
+    }
     else if(typeof parameters.id!=='string'||!parameters.id)throw new ModelError('invalid','Delivery id required');
     else if(operation==='detail')result=delivery.detail(parameters.id,who);
     else if(operation==='submit'){
@@ -315,7 +351,8 @@ on('tool',async event=>{
    }
    case 'action':{
     await runtime.bindResponsibility();
-    const mutation=runtime.workerMutation(input(a),event.call?.executionRunId);
+    omitEmptyStrings(a,'adapterId','fromReceipt');
+    const mutation=runtime.workerMutation(a,event.call?.executionRunId);
     if (mutation.target === 'application-read' && mutation.applicationTarget !== undefined) {
      if (!event.call?.executionRunId) throw new CoreError('FORBIDDEN', 'One-time reads require an active Mind Run');
      mutation.actionKey = `read:${event.call.id}`;
@@ -338,11 +375,20 @@ on('tool',async event=>{
    }
    case 'check':if(who.role!=='owner')throw new ModelError('forbidden','Only the owner can manually check');result=await background(true);break;
   }
-  if(changesWorkbench)publishWorkbenchChanges(event.id==='applications'||event.id==='recovery');
+  if(changesWorkbench)publishWorkbenchChanges();
   return {result:{json:JSON.stringify(result)}};
- }catch(error){log(event.id,error);if(error instanceof ModelError)throw error;if(error instanceof CoreError)return {result:{json:JSON.stringify({error:{code:error.code,message:error.message}})}};throw new ModelError('failed',error instanceof Error?error.message:'Mind operation failed');}
+ }catch(error){
+  log(event.id,error);
+  if(error instanceof ModelError)throw error;
+  if(error instanceof CoreError){
+   if(event.id==='admission-verdict'||event.id==='verdict')
+    throw new ModelError(error.code==='INVALID_INPUT'?'invalid':error.code.toLowerCase(),error.message);
+   return {result:{json:JSON.stringify({error:{code:error.code,message:error.message}})}};
+  }
+  throw new ModelError('failed',error instanceof Error?error.message:'Mind operation failed');
+ }
 });
 on('activated',async()=>{pagesReady=false;await register();return {};});
 const reconciliationTimer=setInterval(()=>{void background();},10000),registrationTimer=setInterval(()=>{void register();},60000);
-onDisconnect(()=>{closed=true;clearInterval(reconciliationTimer);clearInterval(registrationTimer);void observationCoordinator.settled().catch(error=>log('observation_shutdown_failed',error)).finally(()=>{delivery.close();proof.close();runtime.close();notifications.close();actions.close();application?.close();store.close();});});
+onDisconnect(()=>{closed=true;clearTimeout(workbenchPublishTimer);clearInterval(reconciliationTimer);clearInterval(registrationTimer);void observationCoordinator.settled().catch(error=>log('observation_shutdown_failed',error)).finally(()=>{delivery.close();proof.close();runtime.close();notifications.close();actions.close();application?.close();store.close();});});
 void register().then(()=>{if(!closed)void background();});

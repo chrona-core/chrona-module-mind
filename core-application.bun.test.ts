@@ -18,8 +18,12 @@ function fixture(approveRead?: ConstructorParameters<typeof CoreApplication>[5])
   let rows = [{ id: 'app-1', name: 'catalog', activeHash: 'hash-1' }, { id: 'pi-real', name: 'pi', activeHash: 'pi-hash' }, { id: 'mind-real', name: 'mind', activeHash: 'mind-hash' }];
   const calls: { target: unknown; args: unknown; options: Parameters<CoreCall>[2] }[] = [];
   let reply: (args: Record<string, unknown>) => Promise<unknown> = async () => ({ items: ['actual value'] });
+  let beforeDirectory: (() => Promise<void>) | undefined;
   const call: CoreCall = async (target, args, options) => {
-    if (target === 'modules.list') return { items: structuredClone(rows), nextCursor: null };
+    if (target === 'modules.list') {
+      if (beforeDirectory) await beforeDirectory();
+      return { items: structuredClone(rows), nextCursor: null };
+    }
     if (target === 'modules.describe') return { ...rows.find(row => row.id === args.moduleId), status: 'active' };
     if (target === 'modules.tools') return { source: { hash: rows.find(row => row.id === (args.target as {moduleId:string}).moduleId)?.activeHash }, admission: { readOnly: true } };
     calls.push({ target, args: structuredClone(args), options: structuredClone(options) }); return reply(args);
@@ -33,6 +37,7 @@ function fixture(approveRead?: ConstructorParameters<typeof CoreApplication>[5])
   return { app, store, service, directory, call, calls, pursuit, grantInput,
     setRows: (next: typeof rows) => { rows = next; }, rows: () => rows,
     setReply: (fn: typeof reply) => { reply = fn; },
+    setBeforeDirectory: (fn?: typeof beforeDirectory) => { beforeDirectory = fn; },
     input: (adapterId: string, actionKey = 'read-1'): ApplicationInvokeInput => ({ actionKey, pursuitId: pursuit.id,
       expectedRevision: pursuit.revision, expectedVisibilityRevision: 0, adapterId, params: structuredClone(grantInput.params) }) };
 }
@@ -317,6 +322,95 @@ test.each([['qq','auth-verification'],['token-usage','verification-status']])('r
   const failed = await f.app.invoke(f.input(a.id), runtime);
   expect(failed.status).toBe('failed'); expect(failed.responseBody).toBeUndefined(); expect(failed.responseDigest).toBeUndefined();
  });
+
+function writeGrant(f: ReturnType<typeof fixture>): ApplicationGrantInput {
+  return { ...f.grantInput, effect: 'write', tool: 'archive', receiptTool: 'archive-status',
+    pursuitId: f.pursuit.id, description: 'Archive the exact reviewed catalog entry' };
+}
+
+test.each(['revoke', 'version'] as const)('a write grant cannot dispatch after %s during directory lookup', async change => {
+  const f = fixture(), grant = writeGrant(f), adapter = await f.app.grant(grant, owner);
+  const other = new CoreApplication(f.directory, f.service, f.call, 'mind-real');
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  f.setBeforeDirectory(async () => { entered.resolve(); await release.promise; });
+  const command = { ...f.input(adapter.id, 'stale-write'), effect: 'write' as const };
+  const pending = f.app.invoke(command, runtime);
+  try {
+    await Promise.race([entered.promise, pending.then(() => { throw Error('Write completed before directory lookup'); })]);
+    expect(f.calls).toEqual([]);
+    if (change === 'revoke') expect(other.revoke(adapter.id, owner).revokedAt).toBeDefined();
+    else f.setRows(f.rows().map(row => row.id === grant.moduleId ? { ...row, activeHash: 'hash-2' } : row));
+    release.resolve();
+    await expect(pending).rejects.toThrow(change === 'revoke' ? 'revoked' : 'active version changed');
+    expect((await other.list(owner)).map(item => item.id)).not.toContain(adapter.id);
+    await expect(other.invoke(command, runtime)).rejects.toThrow(change === 'revoke' ? 'revoked' : 'active version changed');
+    expect(() => other.readReceipt(`mind-application:${coreDigest(command.actionKey)}`, owner)).toThrow('receipt not found');
+    expect(f.store.read().actions.find(action => action.id === command.actionKey)).toBeUndefined();
+    expect(f.calls).toEqual([]);
+  } finally {
+    release.resolve();
+    await pending.catch(() => {});
+    other.close();
+  }
+});
+
+test.each(['succeeded', 'failed'] as const)('revocation leaves the in-flight write to its original %s receipt', async outcome => {
+  const f = fixture(), grant = writeGrant(f), adapter = await f.app.grant(grant, owner);
+  const command = { ...f.input(adapter.id, 'archive-original'), effect: 'write' as const };
+  const ref = `mind-application:${coreDigest(command.actionKey)}`;
+  const expectedTarget = { moduleId: grant.moduleId, hash: grant.activeHash };
+  const writeCall = { target: { moduleId: grant.moduleId, tool: grant.tool }, args: grant.params,
+    options: { key: ref, expectedTarget } };
+  const receiptCall = { target: { moduleId: grant.moduleId, tool: grant.receiptTool }, args: { operationKey: ref },
+    options: { expectedTarget } };
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let body = { operationKey: 'a-different-operation', outcome: 'succeeded' };
+  f.setReply(async args => {
+    if ('operationKey' in args) return body;
+    entered.resolve();
+    await release.promise;
+    throw Error('write reply lost');
+  });
+  const pending = f.app.invoke(command, runtime);
+  const other = new CoreApplication(f.directory, f.service, f.call, 'mind-real');
+  try {
+    await Promise.race([entered.promise, pending.then(() => { throw Error('Invocation completed before write dispatch'); })]);
+    expect(f.calls).toEqual([writeCall]);
+    const original = other.readReceipt(ref, owner);
+    expect(original).toMatchObject({ status: 'unknown', adapterId: adapter.id, pursuitId: f.pursuit.id,
+      activeHash: grant.activeHash, runRef: runtime.execution!.runRef });
+    expect(await other.grant(grant, owner)).toEqual(adapter);
+    await expect(other.invoke({ ...command, actionKey: 'concurrent-write' }, runtime)).rejects.toThrow('one-use');
+    other.revoke(adapter.id, owner);
+    release.resolve();
+    expect(await pending).toEqual(original);
+    expect(f.calls).toEqual([writeCall, receiptCall]);
+  } finally {
+    release.resolve();
+    await pending.catch(() => {});
+    other.close();
+  }
+  const reopened = new CoreApplication(f.directory, f.service, f.call, 'mind-real');
+  try {
+    await expect(reopened.invoke({ ...command, actionKey: 'after-revoke' }, runtime)).rejects.toThrow('revoked');
+    expect(await reopened.reconcileWrites('another-run')).toEqual({ settled: true, observed: false });
+    expect(f.calls).toEqual([writeCall, receiptCall]);
+    body = { operationKey: ref, outcome: 'pending' };
+    expect(await reopened.reconcileWrites(runtime.execution!.runRef)).toEqual({ settled: false, observed: false });
+    expect(reopened.readReceipt(ref, owner)).toMatchObject({ status: 'unknown' });
+    expect(reopened.readReceipt(ref, owner).responseBody).toBeUndefined();
+    body = { operationKey: ref, outcome };
+    expect(await reopened.reconcileWrites(runtime.execution!.runRef)).toEqual({ settled: true, observed: true });
+    expect(reopened.writeRefs(f.pursuit.id)).toEqual([ref]);
+    const terminal = reopened.readReceipt(ref, owner);
+    expect(terminal).toMatchObject({ ref, status: outcome, adapterId: adapter.id, responseBody: body, responseDigest: coreDigest(body) });
+    expect(f.store.read().actions.find(action => action.id === command.actionKey)?.outcome).toBe(outcome);
+    body = { operationKey: ref, outcome: outcome === 'failed' ? 'succeeded' : 'failed' };
+    expect(await reopened.reconcileWrites(runtime.execution!.runRef)).toEqual({ settled: true, observed: true });
+    expect(f.app.readReceipt(ref, owner)).toEqual(terminal);
+    expect(f.calls).toEqual([writeCall, receiptCall, receiptCall, receiptCall]);
+  } finally { reopened.close(); }
+});
 
 test('focus is local to reviewed apps overview and cannot expand another adapter contract', async () => {
   const f = fixture(), granted = await f.app.grant(f.grantInput, owner);

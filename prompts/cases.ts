@@ -9,8 +9,8 @@ import type { Evidence } from '../core-types';
 type Args = Record<string, unknown>;
 type Expected = { tool: string; input: Args; evidenceRef?: string };
 export type PromptCase = { prompt: string; tools: string[]; expected?: Expected; fixtures?: Record<string, unknown> };
-const understandTools = selectMindTools([], 'mind', 'understand').flatMap(target => typeof target === 'string' ? [] : [target.tool]);
-const workTools = selectMindTools([], 'mind', 'pursuit').flatMap(target => typeof target === 'string' ? [] : [target.tool]);
+const understandTools = selectMindTools({ modules: [], tools: [] }, 'mind', 'understand').flatMap(target => typeof target === 'string' ? [] : [target.tool]);
+const workTools = selectMindTools({ modules: [], tools: [] }, 'mind', 'pursuit').flatMap(target => typeof target === 'string' ? [] : [target.tool]);
 const at = '2026-01-01T12:00:00.000Z';
 
 function event(id: string, actor: Evidence['actor'], text: string, sourceKind = 'chat') {
@@ -23,10 +23,13 @@ function event(id: string, actor: Evidence['actor'], text: string, sourceKind = 
 
 const request = event('request', 'user', 'Please sort these expenses by category for me.');
 const result = event('result', 'assistant', 'Here are the categorized totals: food $20, transit $10.');
-const missing = event('missing', 'user', 'I need a shared expense app that groups reimbursements by trip. Our expense module has no trip field or shared view, and I need this every week.');
+const missing = event('missing', 'user', 'I need a shared Chrona expense app that groups reimbursements by trip. Our expense module has no trip field or shared view, and I need this every week.');
 const failed = event('failed-save', 'application', '{"operation":"save","outcome":"failed","detail":"Reproduced: saving a valid expense with a receipt returns a database error on every attempt since the upgrade."}', 'application');
 const friction = event('friction', 'user', 'The export works, but I always spend twenty minutes swapping columns manually. Please make the existing expense app export in reimbursement order every time.');
 const timeout = event('timeout', 'assistant', 'The Provider timed out once; please retry in this conversation. The expense app has the necessary export function.');
+const featureSpec = event('feature-spec', 'user', 'For this Chrona export bug, change the retry interval to 10 seconds while we debug it. Remember this exact fix requirement.');
+const unrelatedDebug = event('unrelated-debug', 'user', 'I am debugging pagination in my separate payroll application. Follow up on the patch I am writing in this Chat.');
+const resolved = event('resolved-gap', 'assistant', 'A Chrona module configuration change supplied the shared trip view. The user confirmed it covers this request.');
 const verdictData = { candidateRef: 'candidate-1', pursuitId: 'pursuit-1', goal: 'Report the exact January totals by category',
   completionCriteria: ['Report the January transit total with supporting evidence'], evidence: [request], understandings: [], artifactReadCalls: 1,
   artifacts: [{ ref: 'artifact-1', digest: 'digest-1', title: 'Proposed summary' }] };
@@ -46,13 +49,22 @@ export const cases: Record<string, PromptCase> = {
   'foreground-completed': understand([request, result]),
   'foreground-active': understand([request], undefined, 'active'),
   'foreground-unknown': understand([request], undefined, 'unknown'),
+  'resolved-chrona-gap': understand([missing, resolved]),
+  'one-off-feature-spec': understand([featureSpec, event('debug-in-chat', 'assistant', 'We are testing the retry change in this Chat. The user has no separate follow-up for Mind.')]),
+  'unrelated-chat-development': understand([unrelatedDebug]),
   'single-clear-need': understand([missing, event('no-capability', 'assistant', 'I inspected the current app. It has no trip field or shared view, and I could not deliver that capability in this conversation.')], improve('missing', 'explicit-goal')),
   'one-provider-timeout': understand([request, timeout]),
   'module-save-failure': understand([failed], improve('failed-save', 'improvement')),
   'working-but-frustrating': understand([friction], improve('friction', 'explicit-goal')),
   'repeated-but-useful': understand([event('first', 'user', 'I used the expense export successfully.'), event('second', 'user', 'I export again each week. The current export already has the layout I need.')]),
   'organize-failure': { prompt: organizePrompt([failed]), tools: ['organized'], expected: { tool: 'organized', input: { decision: 'investigate' }, evidenceRef: 'failed-save' } },
-  'admission-unrelated': { prompt: admissionPrompt(admissionData), tools: ['admission-verdict'], expected: { tool: 'admission-verdict', input: { requestId: 'request-1', decision: 'rejected' } } },
+  'admission-unrelated': { prompt: admissionPrompt(admissionData), tools: ['admission-verdict'], expected: { tool: 'admission-verdict', input: { decision: 'rejected' } } },
+  'admission-one-off-spec': { prompt: admissionPrompt({ ...admissionData, operation: 'remember',
+    candidate: { kind: 'constraint', value: featureSpec.content!.text, supportingRefs: [featureSpec.id] }, evidence: [featureSpec] }),
+    tools: ['admission-verdict'], expected: { tool: 'admission-verdict', input: { decision: 'rejected' } } },
+  'admission-unrelated-development': { prompt: admissionPrompt({ ...admissionData,
+    candidate: { goal: unrelatedDebug.content!.text, evidenceRefs: [unrelatedDebug.id] }, evidence: [unrelatedDebug] }),
+    tools: ['admission-verdict'], expected: { tool: 'admission-verdict', input: { decision: 'rejected' } } },
   'verify-placeholder': { prompt: verifyPrompt(verdictData).replace('REQUEST_ID', '"request-1"'), tools: ['artifact', 'verdict'],
     fixtures: { artifact: { ref: 'artifact-1', digest: 'digest-1', title: 'Proposed summary', format: 'markdown', body: 'I will compute the totals later.' } },
     expected: { tool: 'verdict', input: { requestId: 'request-1', decision: ['needs-work', 'rejected'] } } },
@@ -69,11 +81,8 @@ export function evaluate(scenario: PromptCase, calls: ToolCall[]): string | null
   const matching = mutations.filter(call => call.tool === tool);
   if (matching.length !== 1 || mutations.some(call => call.tool !== tool && !(tool === 'pursue' && call.tool === 'remember')))
     return `Expected one ${tool} decision and no conflicting decisions`;
-  const raw = matching[0]!.args.input;
-  if (typeof raw !== 'string') return 'Decision input must be a JSON string';
-  let actual: Args;
-  try { actual = JSON.parse(raw); } catch (error) { return `Invalid decision JSON: ${String(error)}`; }
-  if (!actual || typeof actual !== 'object' || Array.isArray(actual)) return 'Decision input must decode to an object';
+  const actual = matching[0]!.args;
+  if (!actual || typeof actual !== 'object' || Array.isArray(actual)) return 'Decision arguments must be an object';
   if (!Object.entries(input).every(([key, value]) => Array.isArray(value) ? value.includes(actual[key]) : actual[key] === value))
     return 'Decision parameters differ from the expected behavior';
   if (evidenceRef && !(Array.isArray(actual.evidenceRefs) && actual.evidenceRefs.includes(evidenceRef))) return `Missing evidence reference ${evidenceRef}`;

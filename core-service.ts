@@ -649,13 +649,8 @@ export class CoreMindService {
       if (tx.settings().restoreBlocked) fail("RESTORE_BLOCKED", "Restored memory is unavailable until owner review");
       const checkpoint = tx.get("checkpoint", sourceIdentity);
       // A local checkpoint can still be complete while Chat has already withdrawn and reauthorized.
-      if (!checkpoint?.coverage.complete || checkpoint.epoch !== source.epoch || checkpoint.scopeRevision !== source.scopeRevision) return { items: [] };
-      const pursuits = tx.visiblePursuits({ limit: 8, includeEndedFollowUps: true,
-        readable: scope => readable(access, scope),
-        applies: item => readable(access, item.scope) && "evidenceRefs" in item && (item as Pursuit).evidenceRefs.some(id => {
-          const evidence = tx.get("evidence", id);
-          return evidence?.sourceIdentity === sourceIdentity && evidence.origin.rootId === conversationId;
-        }) });
+      if (!checkpoint?.coverage.complete || checkpoint.coverage.gap || checkpoint.epoch !== source.epoch || checkpoint.scopeRevision !== source.scopeRevision) return { items: [] };
+      const pursuits = tx.conversationPursuits(sourceIdentity, conversationId, scope => readable(access, scope));
       const items = pursuits.map(p => ({ id: p.id, revision: p.revision, status: p.followUp?.phase === "waiting" ? "waiting" : p.status === "ended" ? "ended" : p.paused ? "paused" : p.status,
         goal: p.goal.slice(0, 300), waitFor:p.waitFor, waitReason: p.waitReason?.slice(0, 500), nextStep: p.nextStep?.slice(0, 500),
         artifactRefs: p.artifactRefs.slice(0, 3), updatedAt: p.updatedAt }));

@@ -44,6 +44,7 @@ function fixture(lifecycleFacts?: () => unknown[], foreground: boolean | 'eviden
   worker.facts = [fact('action', artifactToolResult(document), 'original-action', 'worker-run'), fact('progress', { value: candidate }, 'progress', 'worker-run')];
   workers.save(worker);
   const state = { active: true, loseRunReply: false, runCalls: [] as Array<{ key?: string; args: Record<string, unknown> }>,
+    reads: [] as Record<string, unknown>[], beforeRead: undefined as (() => Promise<void>) | undefined,
     items: [] as unknown[], ended: false, verifierActive: true, stopConfirmed: false, stopCalls: 0 };
   const call: CoreCall = async (target, args, options) => {
     if (target === 'agent.run') {
@@ -52,8 +53,13 @@ function fixture(lifecycleFacts?: () => unknown[], foreground: boolean | 'eviden
       return { runId: binding.runId, contextId: 'verifier-context', active: true, status: 'running' };
     }
     if (target === 'agent.stop') { state.stopCalls++; return { runId: binding.runId, contextId: 'verifier-context', active: state.verifierActive, status: 'stopping', stopConfirmed: state.stopConfirmed }; }
-    if (target === 'agent.read') return { run: { runId: binding.runId, contextId: 'verifier-context', active: state.verifierActive, status: state.verifierActive ? 'running' : 'finished' },
-      items: state.items, ended: state.ended, nextCursor: null, interactions: [] };
+    if (target === 'agent.read') {
+      state.reads.push(structuredClone(args));
+      const page = { run: { runId: binding.runId, contextId: 'verifier-context', active: state.verifierActive, status: state.verifierActive ? 'running' : 'finished' },
+        items: state.items, ended: state.ended, nextCursor: null, interactions: [] };
+      await state.beforeRead?.();
+      return page;
+    }
     throw Error(`Unexpected verifier target ${JSON.stringify(target)}`);
   };
   const options = { store, actions, call, lifecycleFacts, self: () => identity, hasActiveRun: () => state.active };
@@ -63,7 +69,7 @@ function fixture(lifecycleFacts?: () => unknown[], foreground: boolean | 'eviden
     decision: 'accepted', observations: [{ criterion: p.completionCriteria[0], satisfied: true,
       observation: 'The full document gives 09:00 and 11:30, matches the original timetable, and arrives before noon.',
       artifactRefs: [document.ref], excerpt: 'Take the 09:00 train, arriving at 11:30 before noon.' }] };
-  return { directory, store, actions, workers, worker, document, candidate, request, input, state,
+  return { directory, store, service, actions, workers, worker, document, candidate, request, input, state,
     get verification() { return verification; },
     restart() { verification.close(); verification = new CoreVerification(directory, options); },
     async start() { state.active = false; const e = workers.get(worker.id); e.settled = true; workers.save(e); await verification.reconcile(now); },
@@ -187,7 +193,7 @@ test('stalled active verifier and unknown effects retain responsibility and dura
     await f.start(); const receipt = f.verification.verdict(f.input, binding);
     f.state.items = [item(fact('artifact', f.document)), item(fact('verdict', receipt))];
     await f.verification.reconcile('2026-11-13T14:11:00.000Z');
-    expect(f.state.stopCalls).toBe(1); expect(f.verification.outstanding()?.stopRequested).toBe(true);
+    expect(f.state.stopCalls).toBe(0); expect(f.verification.outstanding()?.stopRequested).toBe(false);
     expect(f.verification.assess(f.request.id).verified).toBeUndefined(); f.restart();
     expect(f.verification.outstanding()?.stopConfirmed).toBe(false);
     expect(f.store.read().pursuits[0].currentActor?.runRef).toBe('worker-run');
@@ -255,10 +261,84 @@ test('credential-bearing original evidence is refused before any verifier dispat
     f.store.update(tx => tx.put('candidate', candidate));
     const worker = { ...f.worker, facts: [f.worker.facts[0], fact('progress', { value: candidate }, 'other-progress', 'worker-run')] };
     expect(() => f.verification.prepare(candidate.id, worker, now)).toThrow('credential-free');
-    expect(f.state.runCalls).toHaveLength(0);
+    f.restart();
+    expect(f.verification.journal.all().map(entry => entry.id)).toEqual([f.request.id]);
+    expect(JSON.stringify(f.verification.journal.all())).not.toContain('fixture-password-only');
+    expect(f.state.runCalls).toEqual([]);
   } finally { f.cleanup(); }
 });
 
+
+test.each(['requestId', 'candidateRef', 'receipt'] as const)('a persisted verdict cannot be changed or settle with a substituted %s', async field => {
+  const f = fixture();
+  try {
+    await f.start();
+    const credential = f.verification.verdict(f.input, binding);
+    f.restart();
+    expect(f.verification.verdict(f.input, binding)).toEqual(credential);
+    const observations = [{ ...f.input.observations[0]!, observation: 'A different account of the same original result.' }];
+    expect(() => f.verification.verdict({ ...f.input, observations }, binding)).toThrow('persisted verifier verdict cannot change');
+    expect(f.verification.assess(f.request.id).status).toBe('pending');
+    f.finish({ ...credential, [field]: 'substituted' });
+    await f.verification.reconcile(now);
+    f.restart();
+    expect(f.verification.assess(f.request.id)).toEqual({ requestId: f.request.id, candidateRef: f.candidate.receipt,
+      scope: 'local-document', status: 'unverified', reason: 'Missing independent persisted verdict or full original artifact reads' });
+    expect(f.verification.outstanding()).toBeUndefined();
+    expect(f.verification.journal.get(f.request.id)).toMatchObject({ runId: binding.runId, settled: true, status: 'finished' });
+    expect(f.state.runCalls).toHaveLength(1);
+    expect(f.state.stopCalls).toBe(0);
+    expect(f.store.read().pursuits[0]).toMatchObject({ status: 'active', currentActor: { runRef: f.worker.runId } });
+  } finally { f.cleanup(); }
+});
+
+test('forget during verifier read keeps a genuine late result invalidated across restart', async () => {
+  const f = fixture();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let pending: Promise<void> | undefined;
+  try {
+    await f.start();
+    const credential = f.verification.verdict(f.input, binding);
+    const read = { runId: binding.runId, limit: 100, waitMs: 0 };
+    expect(f.state.reads).toEqual([read]);
+    const sentinel = 'WITHDRAWN-VERIFIER-OBSERVATION';
+    f.finish(credential, [item(fact('verdict', { note: sentinel }, 'late-body'))]);
+    f.state.beforeRead = async () => { entered.resolve(); await release.promise; };
+    pending = f.verification.reconcile(now);
+    await Promise.race([entered.promise, pending.then(() => { throw Error('Reconciliation completed before verifier read'); })]);
+    const owner: CoreAccess = { subject: 'owner', role: 'owner', scopes: [{}] };
+    const forgotten = f.service.forget({ actionKey: 'forget-verification-evidence', expectedVisibilityRevision: 0,
+      target: { kind: 'evidence', id: 'e' } }, owner);
+    expect(forgotten.value?.cleanup.mind).toBe('complete');
+    expect(f.verification.cleanupWithdrawn()).toEqual({ deferred: 0 });
+    const invalidated = f.verification.assess(f.request.id);
+    expect(invalidated.status).toBe('invalidated');
+    expect(invalidated.verified).toBeUndefined();
+    release.resolve();
+    await pending;
+    f.state.beforeRead = undefined;
+    f.restart();
+    await f.verification.reconcile(now);
+    expect(f.verification.assess(f.request.id)).toEqual(invalidated);
+    expect(() => f.verification.verdict(f.input, binding)).toThrow('actual current independent verifier');
+    expect(f.verification.outstanding()).toBeUndefined();
+    const stored = f.verification.journal.get(f.request.id);
+    expect(stored).toMatchObject({ runId: binding.runId, status: 'failed', settled: true, stopRequested: true, stopConfirmed: true,
+      args: {}, interactions: [], summary: '', error: null });
+    expect(stored.facts.map(fact => fact.callId)).toEqual(['late-body', 'verdict']);
+    expect(stored.facts.every(fact => fact.output === undefined && fact.receipt === undefined)).toBe(true);
+    expect(JSON.stringify(stored)).not.toContain(sentinel);
+    expect(f.verification.journal.db.query('SELECT count(*) AS count FROM verification_verdicts WHERE request_id=?').get(f.request.id)).toEqual({ count: 0 });
+    expect(f.store.read().pursuits[0]?.status).not.toBe('done');
+    expect(f.state.runCalls).toHaveLength(1);
+    expect(f.state.reads).toEqual([read, read]);
+    expect(f.state.stopCalls).toBe(0);
+  } finally {
+    release.resolve();
+    await pending?.catch(() => {});
+    f.cleanup();
+  }
+});
 
 test('a verifier loses its authority when its coordinator facts change', async () => {
   let facts = [{ receiptId: 'receipt', activeHash: 'approved-version' }];

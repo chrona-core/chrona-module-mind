@@ -1,5 +1,6 @@
 import type { DocumentArtifact } from './core-actions';
 import { redactSensitiveText } from './core-redaction';
+import { CoreError } from './core-types';
 
 /** The kernel retains at most 16,000 characters per string and 32,000 bytes per result. */
 const fitsToolResult = (value: unknown) => {
@@ -25,7 +26,7 @@ const chunkAt = (document: DocumentArtifact, offset: number, end: number): Artif
 });
 function chunkResult(document: DocumentArtifact, offset: number): ArtifactChunk {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset >= document.body.length || splitsCharacter(document.body, offset))
-    throw Error('Artifact offset must address a complete character within the persisted body');
+    throw new CoreError('INVALID_INPUT', 'Artifact offset must address a complete character within the persisted body');
   // Maximize each read within BOTH retained-output bounds, including JSON control escaping.
   let low = offset, high = Math.min(offset + 16000, document.body.length);
   while (low < high) {
@@ -39,7 +40,7 @@ function chunkResult(document: DocumentArtifact, offset: number): ArtifactChunk 
     // this chunk AND the remaining suffix unchanged by the same text redactor used by the kernel.
     if (retainedText(chunk) && retainedText(document.body.slice(end))) return chunk;
   }
-  throw Error('Artifact chunk cannot be retained completely at this offset');
+  throw new CoreError('INVALID_INPUT', 'Artifact chunk cannot be retained completely at this offset');
 }
 
 /** Apply only AFTER the owning adapter's authorized persisted read/create. No caller-supplied material. */

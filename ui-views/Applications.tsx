@@ -26,7 +26,7 @@ export function Applications({ context, busy, uncertain, write, refresh }: { con
         const current = ++generation.current;
         setLoading(true); setError(''); setAdapters(null);
         try {
-            const result = await callMindValue(contextRef.current, 'applications', { input: JSON.stringify({ operation: 'list' }) });
+            const result = await callMindValue(contextRef.current, 'applications', { operation: 'list' });
             if (!Array.isArray(result) || !result.every(isApplication) || result.some(a => a.revokedAt) || new Set(result.map(a => a.id)).size !== result.length)
                 throw Error('应用读取列表返回内容无效，请重新读取');
             if (alive.current && current === generation.current) setAdapters(result);
@@ -65,7 +65,7 @@ export function Applications({ context, busy, uncertain, write, refresh }: { con
         const { adapter, operation } = review;
         const payload = operation === 'grant' ? { operation, moduleId: adapter.moduleId, activeHash: adapter.activeHash, tool: adapter.tool, effect: 'read', params: adapter.params, description: adapter.description }
             : { operation, adapterId: (adapter as ApplicationAdapter).id };
-        void write('applications', { input: JSON.stringify(payload) }, operation === 'grant' ? '已允许这项经过审阅的应用读取。' : '已撤销这项应用读取。', () => {
+        void write('applications', payload, operation === 'grant' ? '已允许这项经过审阅的应用读取。' : '已撤销这项应用读取。', () => {
             if (!alive.current) return;
             setReview(null); setConfirmed(false); void load();
         }, true, result => {

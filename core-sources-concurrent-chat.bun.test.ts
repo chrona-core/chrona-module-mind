@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bu
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store as ChatStore } from "../chrona-module-chat/state";
+import { Store as ChatStore } from "../chrona-module-chat/engine/channels";
 import { objectId } from "../chrona-module-chat/observations";
 import { CoreMindStore, sessionRetractionId } from "./core-store";
 import { CoreMindService } from "./core-service";

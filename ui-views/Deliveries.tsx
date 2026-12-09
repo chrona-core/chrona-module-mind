@@ -73,7 +73,7 @@ export function Deliveries({ context, busy, uncertain, write, refresh, reconcili
     const alive = useRef(true), generation = useRef(0), detailGeneration = useRef(0), contextRef = useRef(context);
     contextRef.current = context;
     useEffect(() => { alive.current = true; return () => { alive.current = false; generation.current++; detailGeneration.current++; }; }, []);
-    const api = (operation: string, fields: Data = {}) => callMind(contextRef.current, 'delivery', { input: JSON.stringify({ operation, ...fields }) });
+    const api = (operation: string, fields: Data = {}) => callMind(contextRef.current, 'delivery', { operation, ...fields });
     function report(e: unknown, event: string) { console.error(JSON.stringify({ component: 'mind-workspace', event, error: { name: e instanceof Error ? e.name : 'UnknownError', message: errorText(e).slice(0, 512) } })); }
     async function load(after?: string) {
         const current = ++generation.current;
@@ -100,7 +100,7 @@ export function Deliveries({ context, busy, uncertain, write, refresh, reconcili
     function act(operation: 'submit' | 'reconcile' | 'withdraw') {
         if (!detail || busy || (uncertain && !(operation === 'withdraw' && canWithdraw)) || (operation !== 'reconcile' && (!confirmed || review !== operation))) return;
         const original = detail;
-        const args = (op: string) => ({ input: JSON.stringify({ operation: op, id: original.id }) });
+        const args = (op: string) => ({ operation: op, id: original.id });
         const validate = (op: typeof operation) => (result: Data) => { matchDelivery(result, original, op); };
         setConfirmed(false);
         void write('delivery', args(operation), '已核对交付记录；状态以原回执为准，原目标仍待核验。', result => {

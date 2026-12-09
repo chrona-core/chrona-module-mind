@@ -4,58 +4,8 @@
   "entry": "index.ts",
   "keepAlive": true,
   "activated": true,
-  "scopes": ["owner:tools", "activity:read"],
   "effects": [],
-  "uses": [
-    "modules.list",
-    "modules.describe",
-    "modules.tools",
-    "modules.health",
-    "modules.receipt",
-    "approvals.request",
-    "approvals.withdraw",
-    "agent.run",
-    "agent.read",
-    "agent.stop",
-    "agent.recover",
-    "web.page-set",
-    "web.publish",
-    "chat.observations",
-    "chat.snapshot",
-    "chat.observation-inventory",
-    "chat.observation-scope",
-    "chat.channel-origin",
-    "qq.auth-verification",
-    "token-usage.verification-status",
-    "notify.send",
-    "notify.follow-up-status",
-    "mind.context",
-    "mind.detail",
-    "mind.remember",
-    "mind.pursue",
-    "mind.control",
-    "mind.feedback",
-    "mind.progress",
-    "mind.action",
-    "mind.artifact",
-    "author.template",
-    "author.prepare",
-    "author.export",
-    "author.import",
-    "author.validate",
-    "author.read",
-    "author.write",
-    "author.list",
-    "author.stage",
-    "author.receipt",
-    "author.source",
-    "mind.applications",
-    "mind.delivery-prepare",
-    "author.submit",
-    "pi.models",
-    "bookmarks.list",
-    "mind.organized"
-  ],
+  "uses": ["*", "web.page-set"],
   "data": {
     "schema": 2,
     "migrate": "migrate-storage.ts"
@@ -63,9 +13,14 @@
   "tests": [
     "test.ts"
   ],
+  "beforeAgentStart": {"tool": "before-agent-start", "scope": "conversation"},
   "tools": [
+    {"name": "before-agent-start", "description": "Provide per-turn context for an authorized run.", "visibility": ["kernel"], "readOnly": true, "retainInput": false,
+      "parameters": {"type": "object", "properties": {"conversationId": {"type": "string"}, "messageId": {"type": "string"}, "runId": {"type": "string"}, "sourceModuleId": {"type": "string"}, "channelModuleId": {"type": "string"}, "text": {"type": "string"}, "epoch": {"type": "string"}, "scopeRevision": {"type": "integer"}}, "required": ["conversationId", "messageId", "runId", "sourceModuleId", "text", "epoch", "scopeRevision"]},
+      "output": {"type": "object", "properties": {"reference": {"type": "string"}}, "additionalProperties": false}},
     {
       "name": "follow-up-authorized",
+      "agentTool": false,
       "description": "Check whether an original-conversation follow-up still allows dispatch or a reply from its source channel.",
       "visibility": ["modules"],
       "readOnly": true,
@@ -75,6 +30,7 @@
     {
       "name": "updates",
       "readOnly": true,
+      "agentTool": false,
       "description": "Read current Mind outcomes and blockers for an original conversation. Only the bound Chat application may query its own source roots; no execution or external notification.",
       "visibility": [
         "modules"
@@ -114,7 +70,8 @@
     {
       "name": "context",
       "readOnly": true,
-      "description": "Read scoped understanding, goals and sources. To cite recent evidence before a pursuit exists, set includeEvidence and use evidence[].id.",
+      "agentTool": true,
+      "description": "Read scoped understanding, goals and sources. Omit maxBytes for the 16384-byte default. To cite recent evidence before a pursuit exists, set includeEvidence and use evidence[].id.",
       "visibility": [
         "owner",
         "modules"
@@ -140,10 +97,11 @@
             ]
           },
           "limit": {
-            "type": "number"
+            "type": "integer", "minimum": 1, "maximum": 100
           },
           "maxBytes": {
-            "type": "number"
+            "type": "integer", "minimum": 512, "maximum": 32768,
+            "description": "Maximum response size in bytes. Omit to use 16384 bytes."
           },
           "includeEvidence": { "type": "boolean" }
         },
@@ -166,6 +124,7 @@
     {
       "name": "overview",
       "readOnly": true,
+      "agentTool": false,
       "description": "Owner workspace: current understanding, continuing work, actual results, coverage and execution budget.",
       "visibility": [
         "owner"
@@ -200,6 +159,7 @@
     {
       "name": "detail",
       "readOnly": true,
+      "agentTool": true,
       "description": "Read one item with its actual evidence and saved local artifacts.",
       "visibility": [
         "owner",
@@ -233,7 +193,7 @@
     },
     {
       "name": "settings",
-      "description": "Owner: read or versioned update learning, background, notification and retention settings; grants no tool permissions.",
+      "description": "Read settings with no arguments. To update, provide the current revision and a patch object containing the fields to change.",
       "visibility": [
         "owner"
       ],
@@ -241,11 +201,79 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "patch": {
-            "type": "string"
-          },
           "revision": {
-            "type": "number"
+            "type": "integer",
+            "minimum": 0
+          },
+          "patch": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "learningEnabled": {
+                "type": "boolean"
+              },
+              "notifyEnabled": {
+                "type": "boolean"
+              },
+              "autoSubmit": {
+                "type": "boolean"
+              },
+              "followUpEnabled": {
+                "type": "boolean"
+              },
+              "followUpHours": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 168
+              },
+              "followUpTimeout": {
+                "type": "string",
+                "enum": [
+                  "start",
+                  "pause",
+                  "cancel"
+                ]
+              },
+              "organizerProviderId": {
+                "type": "string"
+              },
+              "organizerModel": {
+                "type": "string"
+              },
+              "mainProviderId": {
+                "type": "string"
+              },
+              "mainModel": {
+                "type": "string"
+              },
+              "timezone": {
+                "type": "string"
+              },
+              "quietStart": {
+                "type": "string"
+              },
+              "quietEnd": {
+                "type": "string"
+              },
+              "eventRetentionDays": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3650
+              },
+              "diagnosticRetentionDays": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3650
+              },
+              "maxDatabaseBytes": {
+                "type": "integer",
+                "minimum": 65536
+              }
+            },
+            "required": [],
+            "additionalProperties": false
           }
         },
         "required": []
@@ -264,11 +292,12 @@
       },
       "sideEffects": [
         "Writes private Mind state"
-      ]
+      ],
+      "agentTool": false
     },
     {
       "name": "remember",
-      "description": "Record a sourced goal/preference/constraint/habit/environment. input JSON uses actionKey,expectedVisibilityRevision,expectedRevision,id?,kind,value,scope,explicitness,supportingRefs,opposingRefs?. User evidence required for explicit. scope is {} or an object with only projectId/sessionId string identifiers.",
+      "description": "Record a durable understanding from cited evidence. Use the original ID and current revision to update it, or expectedRevision 0 to create it.",
       "visibility": [
         "owner",
         "modules"
@@ -277,12 +306,80 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "actionKey": {
+            "type": "string",
+            "description": "Stable key for this exact mutation."
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "Existing understanding UUID to update (when expectedRevision > 0). Omit when creating a new understanding (expectedRevision = 0)."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "goal",
+              "preference",
+              "constraint",
+              "habit",
+              "environment"
+            ]
+          },
+          "value": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "projectId": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          },
+          "explicitness": {
+            "type": "string",
+            "enum": [
+              "explicit",
+              "inferred"
+            ]
+          },
+          "supportingRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "opposingRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "expiresAt": {
             "type": "string"
           }
         },
         "required": [
-          "input"
+          "actionKey",
+          "expectedVisibilityRevision",
+          "expectedRevision",
+          "kind",
+          "value",
+          "scope",
+          "explicitness",
+          "supportingRefs"
         ]
       },
       "output": {
@@ -299,11 +396,12 @@
       },
       "sideEffects": [
         "Writes private Mind state"
-      ]
+      ],
+      "agentTool": true
     },
     {
       "name": "pursue",
-      "description": "Create or merge a continuing outcome. JSON fields: actionKey, expectedVisibilityRevision, semanticKey, goal, completionCriteria, scope and evidenceRefs. For a paused finding set recordOnly:true. For an original question add askInOrigin:true and use the cited Chat user message origin.rootId as scope.sessionId. Otherwise supply expectedRevision, reason and optional understandingRefs. Owners can add resultAssertions with moduleId, tool, params, path and equals. Scope accepts projectId/sessionId.",
+      "description": "Create or update a continuing outcome with observable completion criteria. Supply reason and expectedRevision for a pursuit. A bound understanding run can use recordOnly to record a finding for owner review.",
       "visibility": [
         "owner",
         "modules"
@@ -312,12 +410,136 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "actionKey": {
+            "type": "string",
+            "description": "Stable key for this exact mutation."
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "Existing pursuit UUID to update (when expectedRevision > 0). Omit when creating a new pursuit (expectedRevision = 0)."
+          },
+          "semanticKey": {
             "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "completionCriteria": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "projectId": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "explicit-goal",
+              "unfinished-commitment",
+              "important-blocker",
+              "improvement"
+            ]
+          },
+          "evidenceRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "understandingRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nextStep": {
+            "type": "string"
+          },
+          "nextStage": {
+            "type": "string",
+            "enum": [
+              "development"
+            ]
+          },
+          "recordOnly": {
+            "type": "boolean",
+            "description": "Record a bound finding for review."
+          },
+          "askInOrigin": {
+            "type": "boolean",
+            "description": "For a bound finding, ask the user once in the originating Chat session."
+          },
+          "resultAssertions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "moduleId": {
+                  "type": "string"
+                },
+                "tool": {
+                  "type": "string"
+                },
+                "params": {
+                  "type": "object",
+                  "properties": {},
+                  "required": [],
+                  "additionalProperties": true
+                },
+                "path": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "equals": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "moduleId",
+                "tool",
+                "params",
+                "path",
+                "equals"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "required": [
-          "input"
+          "actionKey",
+          "expectedVisibilityRevision",
+          "semanticKey",
+          "goal",
+          "completionCriteria",
+          "scope",
+          "evidenceRefs"
         ]
       },
       "output": {
@@ -334,11 +556,12 @@
       },
       "sideEffects": [
         "Writes private Mind state"
-      ]
+      ],
+      "agentTool": true
     },
     {
       "name": "control",
-      "description": "Correct, pause, resume or end actual current item. input JSON kind,id,expectedRevision,expectedVisibilityRevision,operation,actionKey,evidenceRefs?,value?.",
+      "description": "Pause, resume, end or correct an exact understanding or pursuit at its current revision.",
       "visibility": [
         "owner",
         "modules"
@@ -347,12 +570,74 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "actionKey": {
+            "type": "string",
+            "description": "Stable key for this exact mutation."
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "understanding",
+              "pursuit"
+            ],
+            "description": "Target record collection ('understanding' or 'pursuit')."
+          },
+          "id": {
             "type": "string"
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "pause",
+              "resume",
+              "end",
+              "correct"
+            ]
+          },
+          "evidenceRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "value": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "projectId": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          },
+          "completionCriteria": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
-          "input"
+          "actionKey",
+          "expectedVisibilityRevision",
+          "expectedRevision",
+          "kind",
+          "id",
+          "operation"
         ]
       },
       "output": {
@@ -369,11 +654,12 @@
       },
       "sideEffects": [
         "Writes private Mind state"
-      ]
+      ],
+      "agentTool": true
     },
     {
       "name": "feedback",
-      "description": "Explicit user useful/not-useful/reject/restart feedback; input JSON targetKind,targetId,expectedRevision,expectedVisibilityRevision,value,scope,actionKey,evidenceRefs?. Silence never feedback. scope is {} or an object with only projectId/sessionId string identifiers.",
+      "description": "Record the user’s feedback about an exact understanding or pursuit.",
       "visibility": [
         "owner",
         "modules"
@@ -382,12 +668,65 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "actionKey": {
+            "type": "string",
+            "description": "Stable key for this exact mutation."
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "targetKind": {
+            "type": "string",
+            "enum": [
+              "understanding",
+              "pursuit"
+            ]
+          },
+          "targetId": {
             "type": "string"
+          },
+          "value": {
+            "type": "string",
+            "enum": [
+              "useful",
+              "not-useful",
+              "reject",
+              "restart"
+            ]
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "projectId": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          },
+          "evidenceRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
-          "input"
+          "actionKey",
+          "expectedVisibilityRevision",
+          "expectedRevision",
+          "targetKind",
+          "targetId",
+          "value",
+          "scope"
         ]
       },
       "output": {
@@ -404,11 +743,12 @@
       },
       "sideEffects": [
         "Writes private Mind state"
-      ]
+      ],
+      "agentTool": true
     },
     {
       "name": "forget",
-      "description": "Owner: withdraw evidence, understanding, source object or session from Mind only. input JSON target,expectedVisibilityRevision,actionKey. Does not erase original Chat/Provider/external effects.",
+      "description": "Forget the specified evidence, understanding, source object or session and withdraw linked memory.",
       "visibility": [
         "owner"
       ],
@@ -416,12 +756,89 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
-            "type": "string"
+          "actionKey": {
+            "type": "string",
+            "description": "Stable key for this exact mutation."
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "evidence",
+                      "understanding"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "object"
+                    ]
+                  },
+                  "sourceIdentity": {
+                    "type": "string"
+                  },
+                  "objectKind": {
+                    "type": "string"
+                  },
+                  "objectId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "sourceIdentity",
+                  "objectKind",
+                  "objectId"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "session"
+                    ]
+                  },
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "sessionId"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "required": [
-          "input"
+          "actionKey",
+          "expectedVisibilityRevision",
+          "target"
         ]
       },
       "output": {
@@ -438,11 +855,12 @@
       },
       "sideEffects": [
         "Writes private Mind state"
-      ]
+      ],
+      "agentTool": true
     },
     {
       "name": "progress",
-      "description": "Save progress for the current Mind Run. JSON: pursuitId, expectedRevision, expectedVisibilityRevision, actionKey, summary, evidenceRefs, artifactRefs?, originalReceiptRef?, desiredStatus, uncertainty?, nextStep?, waitFor?, waitReason?, wakeOnResultOf?, nextCheckAt?, watchFields?, wakeOnCapability?. For a timed external check, provide the original reusable read receipt once in originalReceiptRef, a future nextCheckAt, and exact watchFields. Completion requires verification.",
+      "description": "Record progress for the current Mind run. Cite the original evidence, artifact references and receipt, and specify the next step or what can resolve a wait.",
       "visibility": [
         "owner",
         "modules"
@@ -451,12 +869,95 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "actionKey": {
+            "type": "string",
+            "description": "Stable key for this exact mutation."
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pursuitId": {
             "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "evidenceRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "artifactRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "originalReceiptRef": {
+            "type": "string"
+          },
+          "desiredStatus": {
+            "type": "string",
+            "enum": [
+              "active",
+              "waiting",
+              "done"
+            ]
+          },
+          "uncertainty": {
+            "type": "string"
+          },
+          "nextStep": {
+            "type": "string"
+          },
+          "waitReason": {
+            "type": "string"
+          },
+          "waitFor": {
+            "type": "string",
+            "enum": [
+              "user",
+              "permission",
+              "external",
+              "provider",
+              "budget",
+              "verification"
+            ]
+          },
+          "wakeOnResultOf": {
+            "type": "string"
+          },
+          "nextCheckAt": {
+            "type": "string"
+          },
+          "watchFields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "wakeOnCapability": {
+            "type": "string"
+          },
+          "nextStage": {
+            "type": "string",
+            "enum": [
+              "development"
+            ]
           }
         },
         "required": [
-          "input"
+          "actionKey",
+          "pursuitId",
+          "summary",
+          "evidenceRefs",
+          "desiredStatus"
         ]
       },
       "output": {
@@ -473,11 +974,12 @@
       },
       "sideEffects": [
         "Writes private Mind state"
-      ]
+      ],
+      "agentTool": false
     },
     {
       "name": "action",
-      "description": "JSON: target=document|application-read|application-write, pursuitId, expectedRevision, expectedVisibilityRevision, actionKey. Reads use applicationTarget:{moduleId,tool} or a reviewed adapterId with exact params, optional fromReceipt or focus. If approval is needed, returns awaiting-read-approval immediately. End the run without repeating the read. Mind resumes with the original result after approval and a successful read. Writes are one-use.",
+      "description": "Create a local document or invoke a guarded application read or write. Use a reviewed adapter or an exact application read target with its declared params.",
       "visibility": [
         "owner",
         "modules"
@@ -486,12 +988,97 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "actionKey": {
+            "type": "string",
+            "description": "Stable key for this exact mutation."
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pursuitId": {
             "type": "string"
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "document",
+              "application-read",
+              "application-write"
+            ]
+          },
+          "document": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "format": {
+                "type": "string",
+                "enum": [
+                  "markdown",
+                  "text"
+                ]
+              }
+            },
+            "required": [
+              "title",
+              "body"
+            ],
+            "additionalProperties": false
+          },
+          "adapterId": {
+            "type": "string"
+          },
+          "applicationTarget": {
+            "type": "object",
+            "properties": {
+              "moduleId": {
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "moduleId",
+              "tool"
+            ],
+            "additionalProperties": false
+          },
+          "params": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true
+          },
+          "fromReceipt": {
+            "type": "string"
+          },
+          "focus": {
+            "type": "object",
+            "properties": {
+              "moduleId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [],
+            "additionalProperties": false
           }
         },
         "required": [
-          "input"
+          "pursuitId",
+          "target"
         ]
       },
       "output": {
@@ -509,11 +1096,13 @@
       "sideEffects": [
         "Writes private Mind state",
         "May perform one explicitly authorized application write for the active pursuit"
-      ]
+      ],
+      "agentTool": false
     },
     {
       "name": "artifact",
       "readOnly": true,
+      "agentTool": false,
       "description": "Read a persisted artifact. For large artifacts follow nextOffset from offset:0 (UTF-16). full=true returns the unprojected response.",
       "visibility": [
         "owner",
@@ -553,6 +1142,7 @@
     },
     {
       "name": "check",
+      "agentTool": false,
       "description": "Owner asks for one source synchronization and bounded background check; does not grant new permissions.",
       "visibility": [
         "owner"
@@ -581,7 +1171,7 @@
     },
     {
       "name": "verdict",
-      "description": "记录当前独立验收 Run 的具体条件核对；真实调用身份及持久工具结果匹配后才可使用。",
+      "description": "Submit a bound verification verdict with observations in completion-criterion order. Include an exact foreground answer excerpt only when the original conversation already delivered the result.",
       "visibility": [
         "owner"
       ],
@@ -589,12 +1179,93 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "requestId": {
             "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "needs-work",
+              "rejected"
+            ]
+          },
+          "observations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "satisfied": {
+                  "type": "boolean"
+                },
+                "observation": {
+                  "type": "string",
+                  "description": "What the original evidence establishes for this criterion."
+                },
+                "artifactRefs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "excerpt": {
+                  "type": "string"
+                },
+                "criterion": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "satisfied",
+                "observation",
+                "artifactRefs"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "foregroundAnswer": {
+            "type": "object",
+            "properties": {
+              "evidenceId": {
+                "type": "string"
+              },
+              "excerpt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "evidenceId",
+              "excerpt"
+            ],
+            "additionalProperties": false
+          },
+          "candidateRef": {
+            "type": "string"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string"
+                },
+                "digest": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "digest"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "required": [
-          "input"
+          "requestId",
+          "decision",
+          "observations"
         ]
       },
       "output": {
@@ -608,11 +1279,12 @@
           "json"
         ],
         "additionalProperties": false
-      }
+      },
+      "agentTool": false
     },
     {
       "name": "recovery",
-      "description": "Inspect recovery or resume after an owner-reviewed restore.",
+      "description": "Read restore status with no arguments. To authorize restored memory after review, supply restoreId, current visibility revision and the explicit decision.",
       "visibility": [
         "owner"
       ],
@@ -620,10 +1292,21 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "restoreId": {
             "type": "string"
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "authorize-restored-memory"
+            ]
           }
-        }
+        },
+        "required": []
       },
       "sideEffects": [
         "Mind recovery authorization"
@@ -639,11 +1322,12 @@
           "json"
         ],
         "additionalProperties": false
-      }
+      },
+      "agentTool": false
     },
     {
       "name": "admission-verdict",
-      "description": "独立语义验收 Run 返回与真实来源及候选绑定的判断；普通应用与调用参数不能授予身份。",
+      "description": "Record the independent semantic admission decision for the current bound candidate.",
       "visibility": [
         "owner"
       ],
@@ -651,12 +1335,22 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
-            "type": "string"
+          "decision": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected"
+            ],
+            "description": "Accept only when evidence supports the entire candidate."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Cite the decisive evidence or explain the gap in a short sentence."
           }
         },
         "required": [
-          "input"
+          "decision",
+          "reason"
         ]
       },
       "output": {
@@ -670,11 +1364,12 @@
           "json"
         ],
         "additionalProperties": false
-      }
+      },
+      "agentTool": false
     },
     {
       "name": "applications",
-      "description": "Owner-reviewed actions. Grant: moduleId, activeHash, tool, effect=read|write, params, description. Writes need pursuitId and receiptTool, use call.key, and query {operationKey} for {operationKey,outcome}. Reads may declare requestParam:{name,kind,fromSameToolResponse?}. Owner revoke: adapterId.",
+      "description": "List application adapters, discover read-only tool contracts by moduleId, or configure reviewed adapters. Writes require pursuitId and receiptTool, use call.key, and query {operationKey} for {operationKey,outcome}.",
       "visibility": [
         "owner"
       ],
@@ -682,10 +1377,74 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "operation": {
+            "type": "string",
+            "enum": [
+              "list",
+              "tools",
+              "grant",
+              "revoke"
+            ]
+          },
+          "moduleId": {
+            "type": "string"
+          },
+          "activeHash": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "effect": {
+            "type": "string",
+            "enum": [
+              "read",
+              "write"
+            ]
+          },
+          "params": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": true
+          },
+          "description": {
+            "type": "string"
+          },
+          "pursuitId": {
+            "type": "string"
+          },
+          "receiptTool": {
+            "type": "string"
+          },
+          "requestParam": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "public-url",
+                  "identifier"
+                ]
+              },
+              "fromSameToolResponse": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "kind"
+            ],
+            "additionalProperties": false
+          },
+          "adapterId": {
             "type": "string"
           }
-        }
+        },
+        "required": []
       },
       "output": {
         "type": "object",
@@ -701,11 +1460,13 @@
       },
       "sideEffects": [
         "Owner may configure or revoke exact reviewed application actions"
-      ]
+      ],
+      "agentTool": false
     },
     {
       "name": "delivery",
-      "description": "Owner/Web delivery records and submission. Operations: list, detail, submit, reconcile, withdraw.",
+      "agentCallable": false,
+      "description": "List delivery records or inspect, submit, reconcile, or withdraw the record identified by id. List supports limit, after, and pursuitId.",
       "visibility": [
         "owner",
         "modules"
@@ -714,12 +1475,33 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "operation": {
+            "type": "string",
+            "enum": [
+              "list",
+              "detail",
+              "submit",
+              "reconcile",
+              "withdraw"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "after": {
+            "type": "string"
+          },
+          "pursuitId": {
             "type": "string"
           }
         },
         "required": [
-          "input"
+          "operation"
         ]
       },
       "output": {
@@ -736,10 +1518,12 @@
       },
       "sideEffects": [
         "The owner or enabled trusted autoSubmit coordinator submits the exact candidate; approval and activation remain separate, reconcile reads the original receipt"
-      ]
+      ],
+      "agentTool": false
     },
     {
       "name": "delivery-prepare",
+      "agentTool": false,
       "description": "Attach one staged Author package to the current Mind pursuit for coordinator review. This tool does not submit or activate the package.",
       "visibility": ["modules"],
       "idempotent": false,
@@ -785,19 +1569,35 @@
     },
     {
       "name": "organized",
-      "description": "Return the exact current operation batch summary and triage decision. No mutation or publishing authority.",
+      "description": "Return a bounded organizer summary and a decision for the exact source batch.",
       "visibility": [
         "modules"
       ],
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "evidenceRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "summary": {
             "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "investigate",
+              "defer",
+              "uncertain"
+            ]
           }
         },
         "required": [
-          "input"
+          "evidenceRefs",
+          "summary",
+          "decision"
         ]
       },
       "output": {
@@ -811,31 +1611,51 @@
           "json"
         ],
         "additionalProperties": false
-      }
+      },
+      "agentTool": false
     },
     {
       "name": "observe",
-      "description": "Report a version-declared observation using report. Legacy applications can use input to report operation outcomes and correlate results with parentEventId. Caller identity and version are kernel bound.",
+      "description": "Ingest a structured report for a declared observation point from its active source version.",
       "visibility": [
         "modules"
       ],
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {"type": "string"},
           "report": {
             "type": "object",
             "properties": {
-              "pointId": {"type": "string"},
-              "eventId": {"type": "string"},
-              "count": {"type": "integer", "minimum": 1, "maximum": 10000},
-              "firstAt": {"type": "string"},
-              "lastAt": {"type": "string"}
+              "pointId": {
+                "type": "string"
+              },
+              "eventId": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000
+              },
+              "firstAt": {
+                "type": "string"
+              },
+              "lastAt": {
+                "type": "string"
+              }
             },
-            "required": ["pointId", "eventId", "count", "firstAt"],
+            "required": [
+              "pointId",
+              "eventId",
+              "count",
+              "firstAt"
+            ],
             "additionalProperties": false
           }
-        }
+        },
+        "required": [
+          "report"
+        ]
       },
       "output": {
         "type": "object",
@@ -848,11 +1668,13 @@
           "json"
         ],
         "additionalProperties": false
-      }
+      },
+      "agentTool": false
     },
     {
       "name": "task-view",
       "readOnly": true,
+      "agentTool": false,
       "description": "Read the owner’s persistent tasks, or one task and its actual progress/artifacts. User interface only; no Agent execution.",
       "visibility": [
         "owner",
@@ -885,7 +1707,7 @@
     },
     {
       "name": "task-control",
-      "description": "Supplement, pause or resume the same persistent task through existing Mind feedback/control. Requires authenticated owner interface and original action key/revisions.",
+      "description": "Pause or resume an exact task, or supplement it with additional text. Supply the original goal when supplementing.",
       "visibility": [
         "owner",
         "modules"
@@ -894,12 +1716,42 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "input": {
+          "actionKey": {
+            "type": "string",
+            "description": "Stable key for this exact mutation."
+          },
+          "expectedVisibilityRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "supplement",
+              "pause",
+              "resume"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "goal": {
             "type": "string"
           }
         },
         "required": [
-          "input"
+          "actionKey",
+          "expectedVisibilityRevision",
+          "expectedRevision",
+          "id",
+          "operation"
         ]
       },
       "output": {
@@ -912,7 +1764,8 @@
         "required": [
           "json"
         ]
-      }
+      },
+      "agentTool": false
     }
   ]
 }

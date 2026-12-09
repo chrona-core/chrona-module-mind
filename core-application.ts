@@ -17,10 +17,10 @@ function clean(value: unknown): unknown {
   return value;
 }
 function text(v: unknown, label: string, max = 256): asserts v is string {
-  if (typeof v !== 'string' || !v.trim() || Buffer.byteLength(v) > max) throw Error(`Invalid ${label}`);
+  if (typeof v !== 'string' || !v.trim() || Buffer.byteLength(v) > max) throw new CoreError('INVALID_INPUT', `Invalid ${label}`);
 }
 function owner(access: CoreAccess) {
-  if (access?.role !== 'owner' || !access.subject) throw Error('Trusted owner configuration is required; autonomous agents cannot grant adapters');
+  if (access?.role !== 'owner' || !access.subject) throw new CoreError('FORBIDDEN', 'Trusted owner configuration is required; autonomous agents cannot grant adapters');
 }
 
 export interface ApplicationGrantInput {
@@ -120,9 +120,9 @@ export class CoreApplication {
     // Directory identities, not display text/tool descriptions, exclude self and privileged surfaces.
     if (row.id === this.selfModuleId || row.id.startsWith('system:') || /^(mind|author|approvals?|secrets?|kernel|system|agent|modules)$/i.test(row.name) ||
       /(?:^|[._:/-])(submit|approvals?|secrets?|kernel|payment|pay|send|delete|publish)(?:$|[._:/-])/i.test(tool)) {
-      throw Error('Administrative or unsupported application target');
+      throw new CoreError('FORBIDDEN', 'Administrative or unsupported application target');
     }
-    if (!/^[a-zA-Z][a-zA-Z0-9_.-]{0,127}$/.test(tool)) throw Error('Invalid application tool');
+    if (!/^[a-zA-Z][a-zA-Z0-9_.-]{0,127}$/.test(tool)) throw new CoreError('INVALID_INPUT', 'Invalid application tool');
   }
   private validate(input: ApplicationGrantInput) {
     text(input.moduleId, 'module ID'); text(input.activeHash, 'active hash'); text(input.tool, 'tool');
@@ -130,19 +130,22 @@ export class CoreApplication {
     if (input.effect === 'write') {
       text(input.pursuitId, 'authorized pursuit ID'); text(input.receiptTool, 'read-only receipt tool');
       if (input.requestParam || input.receiptTool === input.tool || /(?:^|[._:/-])(report|issues?|feedback)(?:$|[._:/-])/i.test(input.tool))
-        throw Error('Write requires fixed arguments and a separate receipt tool');
-    } else if (input.effect !== 'read' || input.pursuitId !== undefined || input.receiptTool !== undefined) throw Error('Invalid reviewed application effect');
-    if (!isObject(input.params)) throw Error('Expected fixed parameters');
+        throw new CoreError('INVALID_INPUT', 'Write requires fixed arguments and a separate receipt tool');
+    } else if (input.effect !== 'read' || input.pursuitId !== undefined || input.receiptTool !== undefined) throw new CoreError('INVALID_INPUT', 'Invalid reviewed application effect');
+    if (!isObject(input.params)) throw new CoreError('INVALID_INPUT', 'Expected fixed parameters');
     if (input.requestParam !== undefined) {
       const rule = input.requestParam;
       if (!isObject(rule) || Object.keys(rule).some(key => !['name', 'kind', 'fromSameToolResponse'].includes(key)) ||
           (rule.fromSameToolResponse !== undefined && (rule.fromSameToolResponse !== true || rule.kind !== 'identifier')) || typeof rule.name !== 'string' ||
           !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(rule.name) || !['public-url', 'identifier'].includes(rule.kind) ||
-          Object.hasOwn(input.params, rule.name)) throw Error('Invalid request parameter rule');
+          Object.hasOwn(input.params, rule.name)) throw new CoreError('INVALID_INPUT', 'Invalid request parameter rule');
     }
     const params = canonical(input.params);
-    if (Buffer.byteLength(params) > MAX_PARAMS_BYTES) throw Error('Params exceed 8 KiB');
-    if (canonical(clean(input.params)) !== params || redactSensitiveText(input.description, Number.MAX_SAFE_INTEGER) !== input.description) throw Error('Credentials cannot be stored in adapter configuration');
+    if (Buffer.byteLength(params) > MAX_PARAMS_BYTES) throw new CoreError('INVALID_INPUT', 'Params exceed 8 KiB');
+    if (canonical(clean(input.params)) !== params || redactSensitiveText(input.description, Number.MAX_SAFE_INTEGER) !== input.description) throw new CoreError('INVALID_INPUT', 'Credentials cannot be stored in adapter configuration');
+  }
+  changeStamp() {
+    return coreDigest(this.db.query("SELECT id, json_extract(json, '$.revokedAt') AS revoked FROM adapters ORDER BY id").all());
   }
   private adapters(): ApplicationAdapter[] {
     return (this.db.query('SELECT json FROM adapters ORDER BY id').all() as { json: string }[]).map(r => JSON.parse(r.json));
@@ -184,12 +187,41 @@ export class CoreApplication {
     return out;
   }
   async list(access: CoreAccess): Promise<ApplicationAdapter[]> {
-    if (!access?.subject || !['owner', 'runtime', 'application'].includes(access.role)) throw Error('Trusted access required');
+    if (!access?.subject || !['owner', 'runtime', 'application'].includes(access.role)) throw new CoreError('FORBIDDEN', 'Trusted access required');
     const rows = await this.directory(), builtins = this.builtin(rows);
     const pursuit = access.execution && this.service.store.read().pursuits.find(p => p.currentActor?.runRef === access.execution?.runRef);
     const used = pursuit ? new Set((this.db.query("SELECT json_extract(json,'$.receipt.adapterId') AS id FROM invocations WHERE json_extract(json,'$.receipt.pursuitId')=? AND json_extract(json,'$.receipt.effect')='write'").all(pursuit.id) as {id:string}[]).map(row=>row.id)) : undefined;
     return [...builtins, ...this.adapters().filter(a => !a.revokedAt && rows.some(r => r.id === a.moduleId && r.activeHash === a.activeHash) &&
       (a.effect === 'read' || access.role === 'owner' || pursuit?.id === a.pursuitId && !!used && !used.has(a.id)))];
+  }
+  async readOnlyTools(moduleId: string) {
+    const info = await this.call('modules.describe', { moduleId });
+    if (!isObject(info) || info.id !== moduleId || info.status !== 'active' || typeof info.name !== 'string' || typeof info.activeHash !== 'string')
+      throw new CoreError('CONFLICT', 'The requested application is not active');
+    const tools: { tool: string; description: string; inputSchema: Record<string, unknown> }[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (let pageNumber = 0; pageNumber < 100; pageNumber++) {
+      const page = await this.call('modules.tools', { query: `${info.name}.`, limit: 100, ...(cursor ? { cursor } : {}) });
+      if (!isObject(page) || !Array.isArray(page.items) || !(page.nextCursor == null || typeof page.nextCursor === 'string'))
+        throw Error('Invalid application tool directory');
+      // The directory lists candidates; only the exact target contract has admission.readOnly.
+      for (const item of page.items) {
+        if (!isObject(item) || item.hash !== info.activeHash || !isObject(item.target) ||
+            item.target.moduleId !== moduleId || typeof item.target.tool !== 'string') continue;
+        const target = { moduleId, tool: item.target.tool };
+        const contract = await this.call('modules.tools', { target });
+        if (!isObject(contract) || !isObject(contract.source) || contract.source.hash !== info.activeHash ||
+            !isObject(contract.admission) || contract.admission.readOnly !== true ||
+            typeof contract.description !== 'string' || !isObject(contract.inputSchema)) continue;
+        tools.push({ tool: target.tool, description: contract.description, inputSchema: contract.inputSchema });
+      }
+      if (!page.nextCursor) return { moduleId, activeHash: info.activeHash, tools };
+      cursor = page.nextCursor;
+      if (seen.has(cursor)) throw Error('Repeated application tool directory cursor');
+      seen.add(cursor);
+    }
+    throw Error('Application tool directory exceeds pagination bound');
   }
   /** Main exposes this only on its authenticated owner configuration path, after source review. */
   async grant(input: ApplicationGrantInput, access: CoreAccess): Promise<ApplicationAdapter> {
@@ -200,13 +232,13 @@ export class CoreApplication {
       ...(input.requestParam !== undefined ? { requestParam: input.requestParam } : {}) });
     this.validate(input);
     const row = (await this.directory()).find(r => r.id === input.moduleId);
-    if (!row || row.activeHash !== input.activeHash) throw Error('Exact active application version is required');
+    if (!row || row.activeHash !== input.activeHash) throw new CoreError('CONFLICT', 'Exact active application version is required');
     this.safeTarget(row, input.tool);
     let pursuitDigest: string | undefined;
     if (input.effect === 'write') {
       this.safeTarget(row, input.receiptTool!);
       const pursuit = this.service.detail({ kind: 'pursuit', id: input.pursuitId! }, access);
-      if (!pursuit.goal || ['done','ended'].includes(pursuit.status)) throw Error('Write grant requires a live pursuit');
+      if (!pursuit.goal || ['done','ended'].includes(pursuit.status)) throw new CoreError('CONFLICT', 'Write grant requires a live pursuit');
       pursuitDigest = coreDigest({goal:pursuit.goal,criteria:pursuit.completionCriteria,scope:pursuit.scope,decision:pursuit.decisionRevision});
     }
     return this.db.transaction(() => {
@@ -226,16 +258,16 @@ export class CoreApplication {
   }
   revoke(id: string, access: CoreAccess): ApplicationAdapter {
     owner(access); text(id, 'adapter ID', 512);
-    const adapter = this.adapters().find(a => a.id === id); if (!adapter) throw Error('Owner adapter not found');
+    const adapter = this.adapters().find(a => a.id === id); if (!adapter) throw new CoreError('NOT_FOUND', 'Owner adapter not found');
     if (!adapter.revokedAt) { adapter.revokedAt = new Date().toISOString(); this.db.query('UPDATE adapters SET json=? WHERE id=?').run(JSON.stringify(adapter), id); }
     return adapter;
   }
   private async resolve(id: string, call?: CoreCall): Promise<ApplicationAdapter & { applicationName: string }> {
     const rows = await this.directory(call), builtins = this.builtin(rows);
     const adapter = builtins.find(a => a.id === id) ?? this.adapters().find(a => a.id === id && !a.revokedAt);
-    if (!adapter) throw Error('Adapter authorization missing or revoked');
+    if (!adapter) throw new CoreError('FORBIDDEN', 'Adapter authorization missing or revoked');
     const row = rows.find(r => r.id === adapter.moduleId);
-    if (!row || row.activeHash !== adapter.activeHash) throw Error('Application active version changed');
+    if (!row || row.activeHash !== adapter.activeHash) throw new CoreError('CONFLICT', 'Application active version changed');
     return this.validateResolved(adapter, row, call);
   }
   private async validateResolved(adapter: ApplicationAdapter, row: DirectoryRow, call?: CoreCall) {
@@ -248,20 +280,20 @@ export class CoreApplication {
     return { ...adapter, applicationName: row.name };
   }
   private async resolveRead(input: ApplicationInvokeInput, access: CoreAccess, call?: CoreCall) {
-    if (!input.adapterId) throw Error('An application adapter is required');
+    if (!input.adapterId) throw new CoreError('INVALID_INPUT', 'An application adapter is required');
     return this.authorizeRead(await this.resolve(input.adapterId, call), input, access, call);
   }
   private async authorizeRead(adapter: ApplicationAdapter & { applicationName: string }, input: ApplicationInvokeInput, access: CoreAccess, call?: CoreCall) {
     if (adapter.effect !== (input.effect ?? 'read') || adapter.effect === 'write' && adapter.pursuitId !== input.pursuitId)
-      throw Error('Adapter effect or pursuit does not match its authorization');
+      throw new CoreError('FORBIDDEN', 'Adapter effect or pursuit does not match its authorization');
     if (adapter.effect === 'write') {
       const p = this.service.detail({kind:'pursuit',id:input.pursuitId},access);
       if (adapter.pursuitDigest !== coreDigest({goal:p.goal,criteria:p.completionCriteria,scope:p.scope,decision:p.decisionRevision}))
-        throw Error('Write grant no longer matches the pursuit goal or decision');
+        throw new CoreError('CONFLICT', 'Write grant no longer matches the pursuit goal or decision');
     }
     const rule = adapter.requestParam;
     if (!rule) {
-      if (input.fromReceipt !== undefined) throw Error('Adapter does not bind a request parameter');
+      if (input.fromReceipt !== undefined) throw new CoreError('INVALID_INPUT', 'Adapter does not bind a request parameter');
       return adapter;
     }
     const value = input.params?.[rule.name];
@@ -269,9 +301,9 @@ export class CoreApplication {
     if (rule.kind === 'public-url') {
       const url = URL.parse(value);
       if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
-        throw Error('Expected a public URL without credentials, query or fragment');
-    } else if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value)) throw Error('Expected a request identifier');
-    if (clean(value) !== value) throw Error('Sensitive request parameter');
+        throw new CoreError('INVALID_INPUT', 'Expected a public URL without credentials, query or fragment');
+    } else if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value)) throw new CoreError('INVALID_INPUT', 'Expected a request identifier');
+    if (clean(value) !== value) throw new CoreError('INVALID_INPUT', 'Sensitive request parameter');
     const pursuit = this.service.detail({ kind: 'pursuit', id: input.pursuitId }, access);
     const requested = pursuit.evidenceRefs.some(id => {
       const e = this.service.detail({ kind: 'evidence', id }, access);
@@ -280,20 +312,21 @@ export class CoreApplication {
     });
     let recorded = false;
     if (input.fromReceipt !== undefined) {
-      if (!rule.fromSameToolResponse) throw Error('Adapter does not authorize request parameters from receipts');
+      if (!rule.fromSameToolResponse) throw new CoreError('FORBIDDEN', 'Adapter does not authorize request parameters from receipts');
       text(input.fromReceipt, 'original application receipt', 256);
       const receipt = this.readReceipt(input.fromReceipt, access);
       const original = await this.resolve(receipt.adapterId, call);
       recorded = !original.requestParam && canonical(original.params) === canonical(adapter.params) && receipt.status === 'succeeded' && receipt.pursuitId === pursuit.id && receipt.moduleId === adapter.moduleId &&
         receipt.activeHash === adapter.activeHash && receipt.tool === adapter.tool && isObject(receipt.responseBody) && receipt.responseBody[rule.name] === value;
-      if (!recorded) throw Error('Request identifier must match the original response from the same authorized tool and pursuit');
+      if (!recorded) throw new CoreError('FORBIDDEN', 'Request identifier must match the original response from the same authorized tool and pursuit');
     }
-    if (pursuit.reason !== 'explicit-goal' || (!requested && !recorded)) throw Error('Request parameter must come from live user evidence linked to this pursuit');
+    if (pursuit.reason !== 'explicit-goal' || (!requested && !recorded)) throw new CoreError('FORBIDDEN', 'Request parameter must come from live user evidence linked to this pursuit');
     return { ...adapter, params: { ...adapter.params, [rule.name]: value } };
   }
   private stored(ref: string): StoredInvocation {
     const row = this.db.query('SELECT json FROM invocations WHERE ref=?').get(ref) as { json: string } | null;
-    if (!row) throw Error('Application receipt not found'); return JSON.parse(row.json);
+    if (!row) throw new CoreError('NOT_FOUND', 'Application receipt not found');
+    return JSON.parse(row.json);
   }
   private save(stored: StoredInvocation) {
     // SQLite CAS preserves the first terminal result even across two adapter instances.
@@ -307,7 +340,7 @@ export class CoreApplication {
   }
   private basis(pursuitId: string, state: CoreState): NonNullable<StoredInvocation['basis']> {
     const p = state.pursuits.find(p => p.id === pursuitId);
-    if (!p) throw Error('Application pursuit not found');
+    if (!p) throw new CoreError('NOT_FOUND', 'Application pursuit not found');
     const understandings = state.understandings.filter(u => p.understandingRefs.includes(u.id));
     return { scope: p.scope, understandingRefs: [...p.understandingRefs],
       evidenceRefs: [...new Set([...p.evidenceRefs, ...understandings.flatMap(u => [...u.supportingRefs, ...u.opposingRefs])])] };
@@ -330,9 +363,9 @@ export class CoreApplication {
     const r = stored.receipt;
     const p = this.service.detail({ kind: 'pursuit', id: r.pursuitId }, access);
     const state = this.service.store.read();
-    if (this.withdrawn(stored, state)) throw Error('Receipt visibility withdrawn');
+    if (this.withdrawn(stored, state)) throw new CoreError('FORBIDDEN', 'Receipt visibility withdrawn');
     const basis = stored.basis ?? this.basis(p.id, state);
-    if (!access.scopes.some(scope => scopeCovers(scope, basis.scope))) throw Error('Caller scope does not cover original receipt');
+    if (!access.scopes.some(scope => scopeCovers(scope, basis.scope))) throw new CoreError('FORBIDDEN', 'Caller scope does not cover original receipt');
     // Read permission uses the caller's current scope and live evidence, not the original actor's responsibility.
     const evidenceRefs = new Set([...basis.evidenceRefs, ...p.evidenceRefs]);
     for (const id of new Set([...basis.understandingRefs, ...p.understandingRefs])) {
@@ -343,7 +376,7 @@ export class CoreApplication {
       const e = this.service.detail({ kind: 'evidence', id }, access);
       if (e.retractedAt || e.expiredAt || (e.sourceIdentity !== 'owner' && e.sourceIdentity !== 'mind-owner' &&
         !state.checkpoints.some(cp => cp.sourceIdentity === e.sourceIdentity && cp.epoch === e.epoch &&
-          cp.scopeRevision === e.scopeRevision && cp.coverage.complete))) throw Error('Receipt evidence is no longer readable');
+          cp.scopeRevision === e.scopeRevision && cp.coverage.complete))) throw new CoreError('FORBIDDEN', 'Receipt evidence is no longer readable');
     }
   }
   readReceipt(ref: string, access: CoreAccess): ApplicationReceipt {
@@ -487,7 +520,6 @@ export class CoreApplication {
       if (!p || !state.settings.enabled || p.paused || ['done', 'ended'].includes(p.status) ||
           this.pendingControl?.(p.id) || this.withdrawn(stored, state) || !stored.access ||
           !isObject(params) || coreDigest(params) !== receipt.argsDigest || this.readGoal(p) !== receipt.goalDigest ||
-          state.visibilityRevision !== receipt.visibilityRevision ||
           (p.currentActor ? p.currentActor.runRef !== receipt.runRef || p.currentActor.stopRequested || p.revision !== receipt.pursuitRevision :
             p.revision !== receipt.pursuitRevision + 1)) return;
       return p;
@@ -646,26 +678,26 @@ export class CoreApplication {
         return this.readReceipt(ref, access);
       }
     }
-    if (this.inFlight.has(input.actionKey)) throw Error('Application read already in flight; query its receipt');
+    if (this.inFlight.has(input.actionKey)) throw new CoreError('CONFLICT', 'Application read already in flight; query its receipt');
     this.inFlight.add(input.actionKey);
     try {
       const adapter = input.applicationTarget ? await this.readTarget(input, access) : await this.resolveRead(input, access);
-      if (canonical(input.params) !== canonical(adapter.params)) throw Error('Params differ from exact owner authorization');
+      if (canonical(input.params) !== canonical(adapter.params)) throw new CoreError('INVALID_INPUT', 'Params differ from exact owner authorization');
       if (input.focus !== undefined) {
         // Projection is defined only for this reviewed response shape, never arbitrary owner tool replies.
-        if (adapter.source !== 'builtin' || adapter.applicationName !== 'apps' || adapter.tool !== 'overview') throw Error('Application focus requires the reviewed apps overview');
-        if (!isObject(input.focus) || (!input.focus.moduleId && !input.focus.name)) throw Error('Application focus requires moduleId or name');
+        if (adapter.source !== 'builtin' || adapter.applicationName !== 'apps' || adapter.tool !== 'overview') throw new CoreError('INVALID_INPUT', 'Application focus requires the reviewed apps overview');
+        if (!isObject(input.focus) || (!input.focus.moduleId && !input.focus.name)) throw new CoreError('INVALID_INPUT', 'Application focus requires moduleId or name');
         if (input.focus.moduleId !== undefined) text(input.focus.moduleId, 'focus module ID');
         if (input.focus.name !== undefined) text(input.focus.name, 'focus application name');
         input.focus = { ...(input.focus.moduleId ? { moduleId: input.focus.moduleId } : {}), ...(input.focus.name ? { name: input.focus.name } : {}) };
       }
-      if (adapter.effect === 'write' && this.pendingControl?.(input.pursuitId)) throw Error('Pending user control holds the write');
+      if (adapter.effect === 'write' && this.pendingControl?.(input.pursuitId)) throw new CoreError('CONFLICT', 'Pending user control holds the write');
       const guard: GuardActionInput = { actionKey: input.actionKey, pursuitId: input.pursuitId,
         expectedRevision: input.expectedRevision, expectedVisibilityRevision: input.expectedVisibilityRevision,
         target: adapter.effect === 'write' ? 'application-write' : 'application-read', arguments: { adapterId: adapter.id, moduleId: adapter.moduleId, activeHash: adapter.activeHash,
           tool: adapter.tool, effect: adapter.effect, params: adapter.params, ...(input.focus ? { focus: input.focus } : {}) } };
       const hasOtherWrite = () => this.db.query("SELECT 1 FROM invocations WHERE json_extract(json,'$.receipt.adapterId')=? AND ref<>?").get(adapter.id,ref);
-      if (adapter.effect === 'write' && hasOtherWrite()) throw Error('This one-use write grant already has an original invocation');
+      if (adapter.effect === 'write' && hasOtherWrite()) throw new CoreError('CONFLICT', 'This one-use write grant already has an original invocation');
       const check = () => {
         checkExecution?.();
         if (this.pendingControl?.(input.pursuitId)) throw new CoreError('CONFLICT', 'A pending user control holds the read');
@@ -688,10 +720,10 @@ export class CoreApplication {
         const prior = this.db.query('SELECT json FROM invocations WHERE ref=?').get(ref) as { json: string } | null;
         if (prior) {
           const original = JSON.parse(prior.json) as StoredInvocation;
-          if (original.receipt.intentDigest !== intentDigest) throw Error('Action key cannot change original application command');
+          if (original.receipt.intentDigest !== intentDigest) throw new CoreError('CONFLICT', 'Action key cannot change original application command');
           return original;
         }
-        if (adapter.effect === 'write' && hasOtherWrite()) throw Error('This one-use write grant already has an original invocation');
+        if (adapter.effect === 'write' && hasOtherWrite()) throw new CoreError('CONFLICT', 'This one-use write grant already has an original invocation');
         const receipt: ApplicationReceipt = { ref, actionKey: input.actionKey, intentDigest, adapterId: adapter.id,
           moduleId: adapter.moduleId, activeHash: adapter.activeHash, tool: adapter.tool, effect: adapter.effect, argsDigest: coreDigest(adapter.params), ...(adapter.receiptTool ? { receiptTool: adapter.receiptTool } : {}),
           applicationName: clean(adapter.applicationName) as string, ...(input.focus ? { focus: input.focus } : {}),
@@ -711,7 +743,7 @@ export class CoreApplication {
         this.save(prepared); originalDispatch = true; return prepared;
       }).immediate();
       if (stored.receipt.status !== 'unknown') { this.visible(stored, access); this.record(stored); return stored.receipt; }
-      if (stored.receipt.contentWithdrawn || !stored.guard || !stored.access) throw Error('Receipt visibility withdrawn; original outcome may still be unknown');
+      if (stored.receipt.contentWithdrawn || !stored.guard || !stored.access) throw new CoreError('FORBIDDEN', 'Receipt visibility withdrawn; original outcome may still be unknown');
       this.record(stored);
       if (stored.approval) {
         await this.advanceReadApproval(stored, false);
@@ -759,7 +791,7 @@ export class CoreApplication {
         console.error(JSON.stringify({ component: 'mind', event: 'application_response_withheld', reason: 'Adapter/version/core authorization revalidation failed' }));
         stored.receipt.status = 'withheld'; stored.receipt.reason = 'authorization-changed';
         stored.receipt.completedAt = new Date().toISOString(); this.save(stored); this.record(stored);
-        throw Error(`Application response withheld after authorization changed; receipt ${ref}`);
+        throw new CoreError('CONFLICT', `Application response withheld after authorization changed; receipt ${ref}`);
       }
       const r = stored.receipt;
       // Each observation belongs to this actual reply; a retry must not reuse an older unknown body.

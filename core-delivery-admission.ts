@@ -3,7 +3,7 @@ import {chmodSync} from 'node:fs';
 import {join} from 'node:path';
 import {z} from 'zod';
 import {canonical} from './core-store';
-import type {CoreExecutionJournal,Execution} from './core-execution';
+import {deliveryFactOutput,type CoreExecutionJournal,type Execution} from './core-execution';
 import type {DeliveryRecord} from './core-delivery';
 const text=z.string().min(1).max(200),hash=z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const admission=z.object({admissionId:text,requestKey:text,submitter:z.object({moduleId:text,hash}).strict(),target:z.object({name:text,moduleId:text.nullable(),expectedActiveHash:hash.nullable()}).strict()}).strict();
@@ -19,12 +19,13 @@ export class CoreDeliveryAdmission {
   if(canonical(actual)!==canonical(e)||!e.runId||!e.principal||!e.ended||e.active||e.settled||e.status!=='settling'||e.terminalStatus!=='finished'||e.stopRequested||e.facts.some(f=>f.status==='unknown'))return 0;
   let count=0;
   for(const f of e.facts){
-   if(f.runId!==e.runId||!f.hash||f.status!=='succeeded'||f.outputState!=='complete')continue;
+   if(f.runId!==e.runId||!f.hash||f.status!=='succeeded')continue;
    const system=f.target==='modules.admit'&&f.moduleId==='system:modules'&&e.tools.includes('modules.admit');
    const target=f.target;
    const author=typeof target==='object'&&target.moduleId===f.moduleId&&['source','stage'].includes(target.tool)&&
     e.tools.some(tool=>typeof tool==='object'&&tool.moduleId===target.moduleId&&tool.tool===target.tool);
-   const output=system?f.output:author&&f.output&&typeof f.output==='object'&&'admission'in f.output?f.output.admission:undefined;
+   const result=deliveryFactOutput(f);
+   const output=system?result:author&&result&&typeof result==='object'&&'admission'in result?result.admission:undefined;
    const parsed=admission.safeParse(output);
    if(!parsed.success||(author&&(parsed.data.submitter.moduleId!==f.moduleId||parsed.data.submitter.hash!==f.hash)))continue;
    const value=parsed.data;if((value.target.moduleId===null)!==(value.target.expectedActiveHash===null))continue;

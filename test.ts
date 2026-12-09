@@ -20,6 +20,7 @@ const previous = process.env.CHRONA_MIND_OFFLINE_STATE;
 process.env.CHRONA_MIND_OFFLINE_STATE = directory;
 let module: Awaited<ReturnType<typeof startModule>> | undefined;
 const forbiddenEffect = () => { throw new Error("Empty Mind acceptance test must not invoke Agent or external effects"); };
+const readToolSchema = { type: 'object', properties: { limit: { type: 'integer' } }, required: [], additionalProperties: false };
 const targetName = (target: unknown): string => {
   if (typeof target === "string") return target;
   const address = target as { moduleId: string; tool: string };
@@ -32,11 +33,12 @@ function decode<T>(reply: Reply): T {
   assert.equal(typeof output?.json, "string", "Mind tools return the SDK {json:string} envelope");
   return JSON.parse(output!.json as string) as T;
 }
-async function request(id: string, args: Record<string, unknown> = {}, caller: Caller = owner): Promise<Reply> {
-  return module!.send({ trigger: { kind: "tool", id, args, caller, firedAt: now }, now, params: {} });
+async function request(id: string, args: Record<string, unknown> = {}, caller: Caller = owner, executionRunId?: string): Promise<Reply> {
+  const call = executionRunId ? { id: crypto.randomUUID(), key: null, attempt: 1, chain: [], executionRunId } : undefined;
+  return module!.send({ trigger: { kind: "tool", id, args, caller, firedAt: now, call }, now, params: {} });
 }
-async function denied(id: string, args: Record<string, unknown>, caller: Caller, code = "forbidden") {
-  const reply = await request(id, args, caller);
+async function denied(id: string, args: Record<string, unknown>, caller: Caller, code = "forbidden", executionRunId?: string) {
+  const reply = await request(id, args, caller, executionRunId);
   if (code === code.toUpperCase()) {
     const result = decode<{ error?: { code: string; message: string } }>(reply);
     assert.equal(result.error?.code, code, JSON.stringify(result));
@@ -55,7 +57,25 @@ function emptyContext(value: ContextResult) {
 try {
   module = await startModule("offline-entry.ts", { self: { moduleId: ids.mind, name: "mind", hash }, stubs: {
     "modules.list": () => ({ items: Object.entries(ids).map(([name, id]) => ({ id, name, activeHash: hash })), nextCursor: null }),
-    "modules.tools": () => ({ items: [], nextCursor: null }),
+    "modules.describe": (args: Record<string, unknown>) => {
+      assert.equal(args.moduleId, ids.chat);
+      return { id: ids.chat, name: 'chat', status: 'active', activeHash: hash };
+    },
+    "modules.tools": (args: Record<string, unknown>) => {
+      if (args.query === 'chat.') return { items: [
+        { hash, target: { moduleId: ids.chat, tool: 'read' } },
+        { hash, target: { moduleId: ids.chat, tool: 'write' } },
+        { hash, target: { moduleId: ids.web, tool: 'read' } },
+        { hash: 'previous-hash', target: { moduleId: ids.chat, tool: 'historical' } },
+      ], nextCursor: null };
+      if (args.target) {
+        const target = args.target as { moduleId: string; tool: string };
+        assert.equal(target.moduleId, ids.chat, 'Discovery must inspect exact contracts only in the requested application');
+        assert.ok(['read', 'write'].includes(target.tool));
+        return { source: { hash }, description: 'Read entries', inputSchema: readToolSchema, admission: { readOnly: target.tool === 'read' } };
+      }
+      return { items: [], nextCursor: null };
+    },
     "web.page-set": (args: Record<string, unknown>) => ({ id: args.id, revision: "sdk-page" }),
     "web.publish": () => ({ published: true }),
     "timers.list": forbiddenEffect, "timers.set": forbiddenEffect, "timers.cancel": forbiddenEffect,
@@ -64,7 +84,7 @@ try {
       coverage: { complete: true }, capturedAt: now, scopeRevision: 0 }),
     "agent.run": forbiddenEffect, "agent.read": forbiddenEffect, "agent.write": forbiddenEffect,
     "agent.stop": forbiddenEffect, "agent.recover": forbiddenEffect, "agent.providers": forbiddenEffect, "agent.register": forbiddenEffect,
-    "agent.native": forbiddenEffect, "notify.send": forbiddenEffect, "author.submit": forbiddenEffect,
+    "agent.native": forbiddenEffect, "notify.send": forbiddenEffect, "author.submit-admitted": forbiddenEffect,
   } });
   // SDK connection precedes the isolated entry's dynamic import and handler registration.
   let ready = false;
@@ -116,29 +136,45 @@ try {
   await denied("overview", forged, { kind: "kernel" });
   await denied("settings", forged, stranger, "FORBIDDEN");
   await denied("check", forged, stranger);
-  await denied("verdict", { input: JSON.stringify(forged) }, stranger);
-  await denied("verdict", { input: JSON.stringify(forged) }, { kind: "module", module: "mind", moduleId: ids.mind, hash: "old-hash" });
+  await denied("verdict", forged, stranger);
+  await denied("verdict", forged, { kind: "module", module: "mind", moduleId: ids.mind, hash: "old-hash" });
   await denied("settings", forged, { kind: "module", module: "mind", moduleId: ids.mind, hash }, "FORBIDDEN");
 
   const settings = decode<CoreSettings>(await request("settings"));
   assert.equal(settings.autoSubmit, false); assert.equal(settings.enabled, true); assert.equal(settings.learningEnabled, true);
   assert.equal(settings.notifyEnabled, false);
   // Current wire supplies patch + settings revision; the adapter owns visibility and the receipt key.
-  const patch = { patch: JSON.stringify({ timezone: "Asia/Shanghai" }), revision: settings.revision };
+  const patch = { patch: { timezone: "Asia/Shanghai" }, revision: settings.revision };
   const receipt = decode<{ actionKey: string; outcome: string; value: CoreSettings }>(await request("settings", patch));
   assert.ok(receipt.actionKey.startsWith("settings:")); assert.equal(receipt.outcome, "applied");
   assert.equal(receipt.value.timezone, "Asia/Shanghai"); assert.equal(receipt.value.revision, settings.revision + 1);
   assert.deepEqual(decode(await request("settings", patch)), receipt, "Same settings request returns its original receipt");
-  await denied("settings", { ...patch, patch: JSON.stringify({ timezone: "UTC" }) }, owner, "CONFLICT");
+  await denied("settings", { ...patch, patch: { timezone: "UTC" } }, owner, "CONFLICT");
   await denied("settings", { ...patch, revision: -1 }, owner, "CONFLICT");
   await denied("settings", { patch: "true", revision: receipt.value.revision }, owner, "invalid");
-  assert.deepEqual(decode(await request("settings")), receipt.value, "Conflicts leave settings unchanged");
+  await denied("settings", { patch: "{", revision: receipt.value.revision }, owner, "invalid");
+  await denied("pursue", {}, owner, "INVALID_INPUT");
+  await denied("artifact", { ref: "mind-document:unknown" }, owner, "NOT_FOUND");
+  await denied("artifact", { ref: "mind-application:unknown" }, owner, "NOT_FOUND");
+  await denied("action", { target: "document", document: { title: "Empty", body: "" } }, owner, "INVALID_INPUT");
+  assert.deepEqual(decode(await request("delivery", { operation: "list", after: "" })),
+    decode(await request("delivery", { operation: "list" })));
+  const verifier = { kind: "module", module: "mind", moduleId: ids.mind, hash } as const;
+  const inspectTools = { operation: 'tools', moduleId: ids.chat };
+  await denied('applications', inspectTools, stranger);
+  await denied('applications', inspectTools, verifier, 'forbidden', 'unbound-run');
+  assert.deepEqual(decode(await request('applications', inspectTools)), {
+    moduleId: ids.chat, activeHash: hash, tools: [{ tool: 'read', description: 'Read entries', inputSchema: readToolSchema }],
+  });
+  await denied("admission-verdict", { decision: "accepted" }, verifier, "invalid", "verifier-run");
+  await denied("verdict", { requestId: "request", observations: [] }, verifier, "invalid", "verifier-run");
+  assert.deepEqual(decode(await request("settings")), receipt.value, "Malformed requests leave settings unchanged and Mind usable");
   const visibilityRevision = (await overview()).visibilityRevision;
   for (const [index, reference] of [{}, null, 17, ""].entries()) {
-    await denied("pursue", { input: JSON.stringify({ actionKey: `invalid-reference:${index}`,
+    await denied("pursue", { actionKey: `invalid-reference:${index}`,
       expectedVisibilityRevision: visibilityRevision, expectedRevision: 0, semanticKey: "invalid-reference",
       goal: "Reject malformed evidence references without failing the application", completionCriteria: ["No pursuit is created"],
-      scope: {}, reason: "explicit-goal", evidenceRefs: [reference], understandingRefs: [] }) }, owner, "INVALID_INPUT");
+      scope: {}, reason: "explicit-goal", evidenceRefs: [reference], understandingRefs: [] }, owner, "INVALID_INPUT");
   }
   assert.deepEqual((await overview()).items, [], "Invalid references leave Mind usable and unchanged");
 
@@ -164,7 +200,7 @@ try {
   emptyContext(await context());
   assert.deepEqual((await overview()).items, []);
   assert.equal(module.calls.filter((call: Call) => targetName(call.params.target).startsWith("agent.")).length, 0);
-  assert.equal(callsFor("notify.send").length, 0); assert.equal(callsFor("author.submit").length, 0);
+  assert.equal(callsFor("notify.send").length, 0); assert.equal(callsFor("author.submit-admitted").length, 0);
   console.log("PASS mind: real CoreMind SDK lifecycle, executable pages, caller boundary, settings CAS and pure empty context/check without Agent");
 } finally {
   try { if (module) await module.stop(); }

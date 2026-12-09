@@ -9,7 +9,7 @@ import {CORE_DATABASE_FILE,coreDigest,type CoreMindStore} from './core-store';
 import { scopeCovers, type CoreMindService } from './core-service';
 import { canSchedulePursuit } from './core-pursuit-transition';
 import { CoreError, type ContextResult, type CoreAccess, type CoreState, type Pursuit, type ReleaseInput } from './core-types';
-import { CoreExecutionJournal, CoreExecutor, type CoreCall, type Execution } from './core-execution';
+import { CoreExecutionJournal, CoreExecutor, type CoreCall, type Execution, type ExecutionHooks } from './core-execution';
 import { readCapabilities,selectMindTools } from './core-capabilities';
 import {mindPromptCapabilities,mindPromptDelivery,type DeliveryOutcome} from './core-prompt';
 import type { CoreActions } from './core-actions';
@@ -30,6 +30,12 @@ const contextRefs = (context: Pick<ContextResult, 'evidence' | 'understandings' 
 });
 const unwrap=(v:unknown)=>object(v)&&typeof v.json==='string'?JSON.parse(v.json) as unknown:v;
 const RUN_PROMPT_LIMIT = 200000;
+const CHAT_IDLE_MS = 20 * 60_000;
+const EVIDENCE_MAX_AGE_MS = 24 * 60 * 60_000;
+const evidenceRoot = (e: CoreState['evidence'][number]) => json([e.sourceIdentity,e.epoch,e.scopeRevision,e.origin.rootId]);
+const evidenceOrder = (a: CoreState['evidence'][number], b: CoreState['evidence'][number]) =>
+ Date.parse(a.occurredAt)-Date.parse(b.occurredAt) || Date.parse(a.receivedAt)-Date.parse(b.receivedAt) ||
+ a.cursor.length-b.cursor.length || a.cursor.localeCompare(b.cursor);
 const pendingDeliveryOutcome = ({status,receipt,directory}:DeliveryOutcome) => (status==='submit-unknown'||!!receipt) && receipt?.state!=='rejected' &&
  !receipt?.members.every(i=>i.selected&&directory.some(m=>m.id===i.moduleId&&m.name===i.name&&m.status==='active'&&m.activeHash===i.hash));
 const workEvidence = (e:CoreState['evidence'][number],maxLength?:number) => {
@@ -42,6 +48,7 @@ export type RuntimeHooks={
  /** Trusted integration only: saved terminal facts are still intact and responsibility is still held. */
  beforeSettle?:(execution:Execution)=>Promise<string|void>;
  blockedPursuit?:(pursuitId:string)=>boolean;
+ selectProvider?:ExecutionHooks['selectProvider'];
  readApprovals?:(pursuitId:string)=>{ref:string;status:string;reason?:string;expiresAt:string;revision:number;hasResult:boolean}[];
  /** Existing delivery facts for bounded repair and workspace continuation; no second outcome store. */
  deliveryOutcomes?:()=>DeliveryOutcome[];
@@ -132,10 +139,14 @@ export class CoreRuntime {
   this.organizer=new CoreOrganizer(store,this.journal);
   this.observationBudget=new CoreObservationBudget(this.journal.db,this.clock);
   this.legacyCapabilityDigest=(this.journal.db.query('SELECT digest FROM runtime_identity WHERE id=1').get() as {digest:string}|null)?.digest??null;
-  const starts=(now:string)=>this.journal.all().filter(e=>e.createdAt.slice(0,10)===now.slice(0,10)).length;
-  this.verification=new CoreVerification(store.directory,{store,actions,call,self,executionIdentity,lifecycleFacts:id=>this.lifecycleFacts(id),hasActiveRun:()=>!!this.journal.outstanding()||!!this.admission?.outstanding(),otherStarts:now=>starts(now)+(this.admission?.journal.all().filter(e=>e.createdAt.slice(0,10)===now.slice(0,10)).length??0)});
-  this.admission=new CoreAdmission(store,call,self,(operation,input,access)=>this.service[operation](input as never,access),{executionIdentity,hasActiveRun:()=>!!this.journal.outstanding()||!!this.verification.outstanding(),otherStarts:now=>starts(now)+this.verification.journal.all().filter(e=>e.createdAt.slice(0,10)===now.slice(0,10)).length});
-  this.executor=new CoreExecutor(this.journal,call,{identity:executionIdentity,current:e=>this.current(e),settle:e=>this.settle(e),admitted:async()=>{await this.bindResponsibility();}});
+  const selectProvider=hooks.selectProvider;
+  this.verification=new CoreVerification(store.directory,{store,actions,call,self,executionIdentity,selectProvider,lifecycleFacts:id=>this.lifecycleFacts(id),hasActiveRun:()=>false});
+  this.admission=new CoreAdmission(store,call,self,(operation,input,access)=>this.service[operation](input as never,access),{executionIdentity,selectProvider,blocksRequest:request=>{
+   const worker=this.journal.outstanding(), verifier=this.verification.outstanding();
+   return !!(worker?.runId&&worker.runId===request.access.execution?.runRef)||request.operation==='control'&&
+    (worker?.subject===request.input.id||verifier?.subject===request.input.id);
+  }});
+  this.executor=new CoreExecutor(this.journal,call,{identity:executionIdentity,selectProvider,current:e=>this.current(e),settle:e=>this.settle(e),admitted:async()=>{await this.bindResponsibility();}});
  }
  private contextAvailable(e: Execution, state: CoreState) {
   if (state.settings.restoreBlocked) return false;
@@ -150,7 +161,17 @@ export class CoreRuntime {
  private current(e:Execution){
   const s=this.store.read();
   if(!s.settings.enabled||s.settings.restoreBlocked||!this.contextAvailable(e,s))return false;
-  if(e.purpose==='understand'||e.purpose==='organize')return s.settings.learningEnabled&&this.sourceReady(e.evidenceRefs??[],s);
+  if(e.purpose==='understand'||e.purpose==='organize'){
+   const refs=e.evidenceRefs??[];
+   if(!s.settings.learningEnabled||!this.sourceReady(refs,s))return false;
+   if(e.purpose==='organize')return true;
+   const chat=s.evidence.filter(item=>refs.includes(item.id)&&item.sourceKind==='chat').sort(evidenceOrder);
+   const latest=chat.at(-1);
+   if(!latest)return true;
+   if(e.status==='prepared'&&Date.parse(this.clock())-Date.parse(latest.occurredAt)>EVIDENCE_MAX_AGE_MS)return false;
+   return !s.evidence.some(item=>item.sourceKind==='chat'&&!item.retractedAt&&!item.expiredAt&&
+    (item.actor==='user'||item.actor==='assistant')&&evidenceRoot(item)===evidenceRoot(latest)&&evidenceOrder(item,latest)>0);
+  }
   const p=s.pursuits.find(item=>item.id===e.subject);
   return !!p&&!this.pendingControl(p.id)&&!p.paused&&!p.currentActor?.stopRequested&&p.status!=='ended'&&p.revision===e.revision&&
    this.sourceReady([...this.pursuitRefs(p,s),...(e.evidenceRefs??[])],s);
@@ -163,7 +184,7 @@ export class CoreRuntime {
  assertProgressStatus(runId:string|undefined,status:unknown,waitFor:unknown){
   const execution=this.journal.outstanding();
   if(execution?.runId===runId&&execution?.evidenceRefs?.length&&!execution.resultMode&&execution.purpose!=='understand'&&execution.purpose!=='organize'
-   &&status!=='done'&&(status!=='waiting'||!['permission','verification','user'].includes(String(waitFor))))throw new Error('Foreground reconciliation requires verified completion or a specific remaining blocker');
+   &&status!=='done'&&(status!=='waiting'||!['permission','verification','user'].includes(String(waitFor))))throw new CoreError('INVALID_INPUT','Foreground reconciliation requires verified completion or a specific remaining blocker');
  }
  /** Startup directory discovery must not delay original-command recovery. */
  async reconcileOriginals(){
@@ -223,63 +244,91 @@ export class CoreRuntime {
     verifier.stopRequested=true;this.verification.journal.save(verifier);
    }
    await this.executor.reconcile(this.lastCheckAt);this.recordSettled();
-   if(this.journal.outstanding())return this.view();
-   await this.verification.reconcile(this.lastCheckAt);await this.applyVerification();if(this.verification.outstanding())return this.view();
-   const today=this.lastCheckAt.slice(0,10);
-   const startsToday=()=>[...this.journal.all(),...this.verification.journal.all(),...this.admission.journal.all()]
-    .filter(e=>e.createdAt.slice(0,10)===today).length;
-   const deferAdmission=dispatch&&!this.admission.outstanding()&&startsToday()===23&&
-    this.store.read().pursuits.some(p=>p.resultAssertions?.length&&canSchedulePursuit(p));
-   if(!deferAdmission&&(admit||this.admission.outstanding()))await this.admission.tick(this.lastCheckAt);
-   this.recordUnderstood();if(this.admission.outstanding())return this.view();
+   await this.verification.reconcile(this.lastCheckAt);await this.applyVerification();
+   if(admit||this.admission.outstanding())await this.admission.tick(this.lastCheckAt);
+   this.recordUnderstood();if(this.journal.outstanding())return this.view();
    const state=this.store.read();if(!dispatch||!state.settings.enabled||state.settings.restoreBlocked)return this.view();
-   this.captureResumes();this.service.maintain(RUNTIME_ACCESS);this.journal.prune(this.lastCheckAt);
+   this.captureResumes();this.service.maintain(RUNTIME_ACCESS);this.journal.prune(this.lastCheckAt,new Set(this.pendingVerifications().map(row=>row.worker_id)));
    if(!this.capabilities)return this.view();
    const sourceReady=(refs:string[])=>this.sourceReady(refs,state);
-   const previous=this.journal.all();
+   const previous=this.journal.all(), pendingAdmission=this.admission.pendingTargetsAndEvidence();
    for(const outcome of this.hooks.deliveryOutcomes?.()??[]){
     if(outcome.status!=='failed')continue;
     const worker=previous.find(e=>e.id===outcome.worker.executionId&&e.subject===outcome.pursuitId);
     if(worker)this.continueAfter(worker,`Delivery failed before acceptance: ${outcome.observation}`);
    }
-   const remaining=24-startsToday();
-   const opportunityReady=previous.filter(e=>e.purpose==='opportunity'&&e.createdAt.slice(0,10)===today).length<8;
-   // Select only dispatchable work: a capped opportunity or a missing verifier slot must not block the tail.
    let pursuitStarted=false;
-   if(remaining>0)for(const p of state.pursuits){
-    if(remaining===1&&!p.resultAssertions?.length)continue;
-    if(!canSchedulePursuit(p)||this.pendingControl(p.id)||this.hooks.blockedPursuit?.(p.id)||
-     !sourceReady(this.pursuitRefs(p,state))||p.reason==='improvement'&&!opportunityReady||!this.retryReady(p,state))continue;
+   for(const p of state.pursuits){
+    if(!canSchedulePursuit(p)||pendingAdmission.targets.has(p.id)||this.pendingControl(p.id)||this.hooks.blockedPursuit?.(p.id)||
+     !sourceReady(this.pursuitRefs(p,state))||!this.retryReady(p,state))continue;
     if(await this.startPursuit(p)){pursuitStarted=true;break;}
    }
-   if(deferAdmission&&!pursuitStarted){await this.admission.tick(this.lastCheckAt);if(this.admission.outstanding())return this.view();}
    const last=previous.filter(e=>e.purpose==='understand'&&e.settled).at(-1);
    // Consume only evidence actually included in a successful understanding run; a concurrent foreground may finish later.
    const understood=new Set((this.journal.db.query('SELECT evidence_id FROM runtime_understood').all() as {evidence_id:string}[]).map(row=>row.evidence_id));
-   const rawRefs = state.evidence.filter(e => {
-    const contradiction = e.sourceKind === 'application' && e.kind === 'result' && isObservationContradiction(e.eventId);
-    return !e.retractedAt && !e.expiredAt && e.sourceIdentity !== 'mind-owner' && e.object.kind !== 'execution'
-      && (e.actor === 'user' || e.kind === 'operation' || contradiction) && sourceReady([e.id]) && !understood.has(e.id);
-   });
-   if(state.settings.learningEnabled&&!pursuitStarted&&remaining>=1&&rawRefs.length&&(manual||!last||Date.parse(this.lastCheckAt)-Date.parse(last.createdAt)>=60000)){
-    const pending=rawRefs.slice(0,25);
-    const ids=new Set(pending.map(e=>e.id)),roots=new Set(pending.map(e=>e.origin.rootId));
-    const related=state.evidence.filter(e=>!e.retractedAt&&!e.expiredAt&&e.object.kind!=='execution'&&
-     roots.has(e.origin.rootId)&&sourceReady([e.id])&&!ids.has(e.id));
-    const evidence=[...pending,...related.slice(-(50-pending.length))];
-    const readable=(scope:CoreAccess['scopes'][number])=>RUNTIME_ACCESS.scopes.some(grant=>scopeCovers(grant,scope));
-    const context=this.store.inspect(tx=>tx.collectContext({query:pending.map(e=>e.content?.text??'').join(' ').slice(0,8192),applies:item=>readable(item.scope),readable,includeCompleted:true,limit:30,maxBytes:32768}));
-    const tools=selectMindTools(this.capabilities.tools,this.self().moduleId,'understand');
-    const data={visibilityRevision:state.visibilityRevision,evidence,context,capabilities:mindPromptCapabilities(this.capabilities,tools),observationGaps:this.observationGaps(state)};
-    let prompt=understandPrompt(data);
-    while(evidence.length&&prompt.length>RUN_PROMPT_LIMIT){
-     evidence.pop();
-     prompt=understandPrompt(data);
+   const pendingUnderstanding=this.journal.db.query('SELECT refs FROM runtime_understanding_pending').all() as {refs:string}[];
+   for(const row of pendingUnderstanding)for(const id of JSON.parse(row.refs) as string[])understood.add(id);
+   const admission=this.admission.outstanding();
+   const reviewingControl=admission&&this.admission.view(admission.subject).operation==='control';
+   const now=Date.parse(this.lastCheckAt);
+   if(state.settings.learningEnabled&&!pursuitStarted&&!reviewingControl&&(manual||!last||now-Date.parse(last.createdAt)>=60000)){
+    const live=state.evidence.filter(e=>!e.retractedAt&&!e.expiredAt&&e.sourceIdentity!=='mind-owner'&&e.object.kind!=='execution'&&
+     now-Date.parse(e.occurredAt)<=EVIDENCE_MAX_AGE_MS);
+    const sessions=new Map<string,CoreState['evidence']>();
+    for(const e of live){
+     if(e.sourceKind!=='chat')continue;
+     const key=evidenceRoot(e), messages=sessions.get(key)??[];
+     messages.push(e);sessions.set(key,messages);
     }
-    if(evidence.length)this.journal.prepare({principal:this.self(),purpose:'understand',subject:`evidence:${evidence.at(-1)!.id}`,
-     contextRefs:contextRefs(context),evidenceRefs:evidence.map(e=>e.id),revision:state.revision,visibilityRevision:state.visibilityRevision,tools,prompt},
-     this.lastCheckAt,remaining+previous.filter(e=>e.createdAt.slice(0,10)===today).length);
-    else console.error(json({component:'mind',event:'understanding_prompt_too_large',error:'No pending evidence fits the Run prompt limit'}));
+    const isPending=(e:CoreState['evidence'][number])=>{
+     const contradiction=e.sourceKind==='application'&&e.kind==='result'&&isObservationContradiction(e.eventId);
+     return (e.actor==='user'||e.kind==='operation'||contradiction)&&!understood.has(e.id)&&!pendingAdmission.evidence.has(e.id);
+    };
+    for(const [key,messages] of sessions){
+     messages.sort(evidenceOrder);
+     const lastMessage=messages.findLast(e=>e.actor==='user'||e.actor==='assistant');
+     // The newest messages take precedence when a transcript exceeds the prompt budget.
+     if(!lastMessage||now-Date.parse(lastMessage.occurredAt)<CHAT_IDLE_MS||!sourceReady([lastMessage.id])){
+      sessions.delete(key);continue;
+     }
+     let remaining=RUN_PROMPT_LIMIT-48_000;
+     const recent=[];
+     for(const message of messages.slice(-50).reverse()){
+      remaining-=json(message).length+1;
+      if(remaining<0)break;
+      recent.push(message);
+     }
+     sessions.set(key,recent.reverse());
+    }
+    const other=live.filter(e=>e.sourceKind!=='chat');
+    const ready=[...other.filter(e=>isPending(e)&&sourceReady([e.id])),
+     ...[...sessions.values()].flatMap(messages=>messages.filter(isPending))].sort(evidenceOrder);
+    const first=ready[0];
+    if(first){
+     const chat=first.sourceKind==='chat';
+     const pending=chat ? ready.filter(e=>evidenceRoot(e)===evidenceRoot(first)) : ready.filter(e=>e.sourceKind!=='chat').slice(0,25);
+     const ids=new Set(pending.map(e=>e.id)),roots=new Set(pending.map(evidenceRoot));
+     const related=chat?sessions.get(evidenceRoot(first))!.filter(e=>!ids.has(e.id)):
+      other.filter(e=>roots.has(evidenceRoot(e))&&!ids.has(e.id)&&!understood.has(e.id)&&sourceReady([e.id])).slice(-(50-pending.length));
+     const evidence=chat?[...pending,...related].sort(evidenceOrder):[...pending,...related];
+     const readable=(scope:CoreAccess['scopes'][number])=>RUNTIME_ACCESS.scopes.some(grant=>scopeCovers(grant,scope));
+     const context=this.store.inspect(tx=>tx.collectContext({query:pending.map(e=>e.content?.text??'').join(' ').slice(0,8192),applies:item=>readable(item.scope),readable,includeCompleted:true,limit:30,maxBytes:32768}));
+     const tools=selectMindTools(this.capabilities,this.self().moduleId,'understand');
+     const data={visibilityRevision:state.visibilityRevision,evidence,capabilities:mindPromptCapabilities(this.capabilities,tools),observationGaps:this.observationGaps(state)};
+     const renderPrompt=()=>{
+      const evidenceIds=new Set(evidence.map(e=>e.id));
+      return understandPrompt({...data,context:{...context,evidence:context.evidence.filter(e=>!evidenceIds.has(e.id))}});
+     };
+     let prompt=renderPrompt();
+     while(evidence.length&&prompt.length>RUN_PROMPT_LIMIT){
+      if(chat)evidence.shift();else evidence.pop();
+      prompt=renderPrompt();
+     }
+     if(evidence.some(e=>ids.has(e.id)))this.journal.prepare({principal:this.self(),purpose:'understand',subject:`evidence:${evidence.at(-1)!.id}`,
+      contextRefs:contextRefs(context),evidenceRefs:evidence.map(e=>e.id),revision:state.revision,visibilityRevision:state.visibilityRevision,tools,prompt},
+      this.lastCheckAt);
+     else console.error(json({component:'mind',event:'understanding_prompt_too_large',error:'No pending evidence fits the Run prompt limit'}));
+    }
    }
    await this.executor.reconcile(this.lastCheckAt);this.recordSettled();this.lastError=null;
   }catch(error){this.lastError=error instanceof Error?error.message.slice(0,500):String(error).slice(0,500);console.error(json({component:'mind',event:'core_tick_failed',error:this.lastError}));}
@@ -297,12 +346,22 @@ export class CoreRuntime {
   });}finally{this.deliveryBusy=false;}
  }
  private pursuitRefs(p:Pursuit,state:CoreState){return [...p.evidenceRefs,...p.understandingRefs.flatMap(id=>{const u=state.understandings.find(u=>u.id===id);return u?[...u.supportingRefs,...u.opposingRefs]:['missing-understanding'];})];}
- private sourceReady(refs:string[],state:CoreState){return refs.every(id=>{const e=state.evidence.find(e=>e.id===id);if(!e||e.retractedAt||e.expiredAt)return false;if(e.sourceIdentity==='owner'||e.sourceIdentity==='mind-owner')return true;
-  if(!state.checkpoints.some(c=>c.sourceIdentity===e.sourceIdentity&&c.epoch===e.epoch&&c.scopeRevision===e.scopeRevision&&c.coverage.complete&&!c.coverage.gap))return false;
-  if('sourceKind'in e&&e.sourceKind==='application')return true;
-  const execution=state.evidence.filter(x=>x.sourceIdentity===e.sourceIdentity&&x.epoch===e.epoch&&x.object.kind==='execution'&&x.origin.rootId===e.origin.rootId&&!x.retractedAt&&!x.expiredAt).sort((a,b)=>b.receivedAt.localeCompare(a.receivedAt))[0];
-  return this.foregroundStatus(execution)==='ended';
- });}
+ private sourceReady(refs:string[],state:CoreState){
+  const foreground=new Map<string,boolean>();
+  return refs.every(id=>{
+   const e=state.evidence.find(e=>e.id===id);
+   if(!e||e.retractedAt||e.expiredAt)return false;
+   if(e.sourceIdentity==='owner'||e.sourceIdentity==='mind-owner')return true;
+   if(!state.checkpoints.some(c=>c.sourceIdentity===e.sourceIdentity&&c.epoch===e.epoch&&c.scopeRevision===e.scopeRevision&&c.coverage.complete&&!c.coverage.gap))return false;
+   if(e.sourceKind==='application')return true;
+   const key=evidenceRoot(e);
+   if(!foreground.has(key)){
+    const execution=state.evidence.filter(x=>x.sourceIdentity===e.sourceIdentity&&x.epoch===e.epoch&&x.object.kind==='execution'&&x.origin.rootId===e.origin.rootId&&!x.retractedAt&&!x.expiredAt).sort((a,b)=>b.receivedAt.localeCompare(a.receivedAt))[0];
+    foreground.set(key,this.foregroundStatus(execution)==='ended');
+   }
+   return foreground.get(key);
+  });
+ }
  private foregroundStatus(execution?:CoreState['evidence'][number]){
   if(!execution)return 'missing';
   try{
@@ -573,7 +632,7 @@ export class CoreRuntime {
   const lifecycleFacts=this.lifecycleFacts(p.id);
   const development = !foreground && p.nextStage === 'development' && !followUp.length && !observedChange && !lifecycleFacts.length;
   const stage = foreground || lifecycleFacts.length ? 'follow-up' : development ? 'development' : 'investigation';
-  const tools=selectMindTools(this.capabilities!.tools,id.moduleId,
+  const tools=selectMindTools(this.capabilities!,id.moduleId,
    stage==='follow-up'?'pursuit':stage==='development'?'development':'investigation')
    .filter(target=>!foreground||(typeof target==='string'||target.moduleId===id.moduleId&&target.tool!=='delivery-prepare'));
   const readable=(scope:Pursuit['scope'])=>RUNTIME_ACCESS.scopes.some(grant=>scopeCovers(grant,scope));
@@ -678,7 +737,7 @@ export class CoreRuntime {
   // Copied context prose still depends on its source even when the source body did not fit.
   refs.evidence=[...new Set([...includedEvidence,...historyEvidence,...packed.candidates.flatMap(candidate=>candidate.evidenceRefs)])];
   const prompt=workPrompt(data);
-  const e=this.journal.db.transaction(()=>{const prepared=this.journal.prepare({principal:this.self(),purpose:p.reason==='improvement'?'opportunity':'pursuit',subject:p.id,basis,capabilityBaselines:Object.fromEntries(this.capabilityIdentities()),contextRefs:refs,evidenceRefs:results.map(e=>e.id),...(!foreground&&results.length?{resultMode:followUp.length?'external':'context'}:{}),revision:p.revision,visibilityRevision:state.visibilityRevision,tools,prompt},this.lastCheckAt!,24-this.verification.journal.all().filter(e=>e.createdAt.slice(0,10)===this.lastCheckAt!.slice(0,10)).length-this.admission.journal.all().filter(e=>e.createdAt.slice(0,10)===this.lastCheckAt!.slice(0,10)).length);
+  const e=this.journal.db.transaction(()=>{const prepared=this.journal.prepare({principal:this.self(),purpose:p.reason==='improvement'?'opportunity':'pursuit',subject:p.id,basis,capabilityBaselines:Object.fromEntries(this.capabilityIdentities()),contextRefs:refs,evidenceRefs:results.map(e=>e.id),...(!foreground&&results.length?{resultMode:followUp.length?'external':'context'}:{}),revision:p.revision,visibilityRevision:state.visibilityRevision,tools,prompt},this.lastCheckAt!);
   this.journal.db.query('INSERT INTO runtime_schedule(subject,basis,attempts,last_id) VALUES(?,?,1,?) ON CONFLICT(subject,basis) DO UPDATE SET attempts=attempts+1,last_id=excluded.last_id,settled_at=NULL,next_retry_at=NULL,error=NULL,retryable=0').run(p.id,prepared.basis!,prepared.id);
   return prepared;}).immediate();
   // Execution ID is a stable pending actor until agent.run returns a real bound run identity.
@@ -767,7 +826,13 @@ export class CoreRuntime {
       this.service.rejectProgress({...mutation,reason:'The original persisted result does not satisfy the exact completion assertions'},RUNTIME_ACCESS);
       continue;
      }
-     const request=this.verification.prepare(candidate.id,e);this.journal.db.query('INSERT OR IGNORE INTO verification_pending(id,candidate_id,worker_id) VALUES(?,?,?)').run(request.id,candidate.id,e.id);continue;}
+     const {db}=this.verification.journal;
+     db.transaction(()=>{
+      const request=this.verification.prepare(candidate.id,e,this.lastCheckAt??this.clock());
+      db.query('INSERT OR IGNORE INTO verification_pending(id,candidate_id,worker_id) VALUES(?,?,?)').run(request.id,candidate.id,e.id);
+     }).immediate();
+     continue;
+    }
     catch(error){const reason=error instanceof Error?error.message:String(error);console.error(json({component:'mind',event:'verification_not_prepared',candidateId:candidate.id,error:reason}));this.service.rejectProgress({candidateId:candidate.id,expectedRevision:candidate.pursuitRevision,expectedVisibilityRevision:state.visibilityRevision,actionKey:`${e.id}:${fact.callId}:reject`,reason:`Verification could not start: ${reason}`},RUNTIME_ACCESS);continue;}
    }
    const documents=candidate.artifactRefs.map(ref=>{try{return this.actions.read(ref);}catch(error){console.error(json({component:'mind',event:'artifact_unverified',error:error instanceof Error?error.message:String(error)}));return null;}});
@@ -823,12 +888,15 @@ export class CoreRuntime {
  }
  private hasPendingVerification(workerId:string){return !!this.journal.db.query('SELECT id FROM verification_pending WHERE worker_id=? AND handled=0').get(workerId);}
  verdict(input:VerdictInput,caller:{moduleId:string;hash:string;runId:string}){return this.verification.verdict(input,caller);}
+ private pendingVerifications(){
+  return this.journal.db.query('SELECT id,candidate_id,worker_id FROM verification_pending WHERE handled=0').all() as {id:string;candidate_id:string;worker_id:string}[];
+ }
  private async applyVerification(){
-  const rows=this.journal.db.query('SELECT id,candidate_id,worker_id FROM verification_pending WHERE handled=0').all() as {id:string;candidate_id:string;worker_id:string}[];
-  for(const row of rows){
-   const result=this.verification.assess(row.id);if(result.status==='pending'||this.verification.outstanding()?.id===row.id)continue;
+  for(const row of this.pendingVerifications()){
+   if(!this.verification.journal.get(row.id).settled)continue;
+   const result=this.verification.assess(row.id);if(result.status==='pending')continue;
    const state=this.store.read(),candidate=state.candidates.find(c=>c.id===row.candidate_id),p=state.pursuits.find(p=>p.id===candidate?.pursuitId);
-   const worker=this.journal.get(row.worker_id);
+   const worker=this.journal.find(row.worker_id);
    const held=!!p&&this.pendingControl(p.id);
    if(held&&candidate)this.discardProgress(candidate.pursuitId,candidate.runRef);
    if(!held&&candidate&&p&&candidate.state==='pending'&&p.revision===candidate.pursuitRevision){
@@ -840,17 +908,32 @@ export class CoreRuntime {
       const earlierRefs=new Set(state.candidates.filter(c=>c.pursuitId===p.id&&c.id!==candidate.id&&c.state==='rejected').flatMap(c=>c.artifactRefs));
       const artifacts=this.actions.list(p.id);
       const earlierDigests=new Set(artifacts.filter(a=>earlierRefs.has(a.ref)).map(a=>a.digest));
-      if(artifacts.some(a=>candidate.artifactRefs.includes(a.ref)&&!earlierDigests.has(a.digest)))this.continueAfter(worker,reason);
+      if(worker&&artifacts.some(a=>candidate.artifactRefs.includes(a.ref)&&!earlierDigests.has(a.digest)))this.continueAfter(worker,reason);
      }
      this.service.rejectProgress({...mutation,reason},RUNTIME_ACCESS);
     }
    }
-   this.releaseActor(worker,`verification:${row.id}:release`);
+   if(worker)this.releaseActor(worker,`verification:${row.id}:release`);
+   else console.error(json({component:'mind',event:'verification_worker_missing',requestId:row.id,workerId:row.worker_id}));
    this.journal.db.query('UPDATE verification_pending SET handled=1 WHERE id=?').run(row.id);
   }
  }
- view(){const e=this.journal.outstanding()??this.verification.outstanding()??this.admission.outstanding(),today=this.clock().slice(0,10),all=[...this.journal.all(),...this.verification.journal.all(),...this.admission.journal.all()].filter(e=>e.createdAt.slice(0,10)===today);return {phase:e?.status??'idle',lastCheckAt:this.lastCheckAt,error:this.lastError,current:e?{id:e.id,subject:e.subject,status:e.status,interactions:e.interactions,stopRequested:e.stopRequested,stopConfirmed:e.stopConfirmed,error:e.error}:null,retry:this.retryView(),observationGaps:this.observationGaps(this.store.read()),budget:{...this.observationBudget.view(),starts:all.length,organizerStarts:all.filter(e=>e.purpose==='organize').length,limit:24,opportunities:all.filter(e=>e.purpose==='opportunity').length,opportunityLimit:8,cost:null,costStatus:'unknown',hardCostLimit:false},autonomousPublishing:{enabled:this.store.read().settings.autoSubmit,reason:this.store.read().settings.autoSubmit?'Runtime automatically submits proven deliveries through the independent lifecycle coordinator; user controls and lifecycle checks still apply':'autoSubmit is disabled; prepared deliveries wait for owner submission'}};}
- private retryView(){const state=this.store.read();return (this.journal.db.query('SELECT subject,basis,attempts,next_retry_at AS nextRetryAt,error FROM runtime_schedule WHERE error IS NOT NULL ORDER BY next_retry_at IS NULL,next_retry_at').all() as {subject:string;basis:string;attempts:number;nextRetryAt:string|null;error:string}[]).filter(row=>{const p=state.pursuits.find(p=>p.id===row.subject);return p&&!p.paused&&!['done','ended'].includes(p.status)&&row.basis===this.basis(p,this.resultFollowUp(p,state),this.observedApplicationChange(p));}).map(({basis:_basis,...row})=>row);}
+ view(){
+  const e=this.journal.outstanding()??this.verification.outstanding()??this.admission.outstanding();
+  const today=this.clock().slice(0,10), currentDay=(run:Execution)=>run.createdAt.startsWith(today);
+  const main=this.journal.all().filter(currentDay);
+  const all=[...main,...this.verification.journal.all().filter(currentDay),...this.admission.journal.all().filter(currentDay)];
+  const state=this.store.read();
+  return {phase:e?.status??'idle',lastCheckAt:this.lastCheckAt,error:this.lastError,
+   current:e?{id:e.id,subject:e.subject,status:e.status,interactions:e.interactions,stopRequested:e.stopRequested,stopConfirmed:e.stopConfirmed,error:e.error}:null,
+   retry:this.retryView(state),observationGaps:this.observationGaps(state),
+   budget:{...this.observationBudget.view(),starts:main.length,organizerStarts:all.filter(e=>e.purpose==='organize').length,
+    opportunities:all.filter(e=>e.purpose==='opportunity').length,cost:null,costStatus:'unknown',hardCostLimit:false},
+   autonomousPublishing:{enabled:state.settings.autoSubmit,reason:state.settings.autoSubmit?
+    'Runtime automatically submits proven deliveries through the independent lifecycle coordinator; user controls and lifecycle checks still apply':
+    'autoSubmit is disabled; prepared deliveries wait for owner submission'}};
+ }
+ private retryView(state:CoreState){return (this.journal.db.query('SELECT subject,basis,attempts,next_retry_at AS nextRetryAt,error FROM runtime_schedule WHERE error IS NOT NULL ORDER BY next_retry_at IS NULL,next_retry_at').all() as {subject:string;basis:string;attempts:number;nextRetryAt:string|null;error:string}[]).filter(row=>{const p=state.pursuits.find(p=>p.id===row.subject);return p&&!p.paused&&!['done','ended'].includes(p.status)&&row.basis===this.basis(p,this.resultFollowUp(p,state),this.observedApplicationChange(p));}).map(({basis:_basis,...row})=>row);}
  cleanupWithdrawn(){this.reconcileReleases();this.organizer.cleanup(this.clock());const state=this.store.read();const live=new Set(state.evidence.filter(e=>!e.retractedAt&&!e.expiredAt).map(e=>e.id));for(const row of this.journal.db.query('SELECT evidence_id FROM runtime_understood').all() as {evidence_id:string}[])if(!live.has(row.evidence_id))this.journal.db.query('DELETE FROM runtime_understood WHERE evidence_id=?').run(row.evidence_id);const cleanup=this.journal.scrubInvalid(e=>this.contextAvailable(e,state));const verifier=this.verification.cleanupWithdrawn();const artifacts=this.actions.forgetPursuits(state.pursuits.filter(p=>p.paused&&!p.goal).map(p=>p.id)),application=artifacts.application;const admission=this.admission.cleanupWithdrawn();const delivery=this.hooks.cleanupWithdrawn?.();return {deferred:cleanup.deferred+verifier.deferred+admission.deferred+artifacts.deferred+(application?.deferred??0)+(delivery?.deferred??0),...(application?{application}:{}),...(delivery?{delivery}:{})};}
  close(){this.receipts.close();this.admission.close();this.verification.close();this.journal.close();}
 }

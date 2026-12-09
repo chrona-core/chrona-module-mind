@@ -1,6 +1,7 @@
 import { CoreError, type FollowUpDecision, type PursuitFollowUp, type Pursuit } from './core-types';
 
 export type PursuitControl = 'pause' | 'resume' | 'end';
+export const RESUME_WAIT_REASON = 'ready to continue';
 
 export type FollowUpEvent =
   | { kind: 'sending'; delivery: PursuitFollowUp & { phase: 'sending' } }
@@ -66,7 +67,7 @@ export function transitionPursuit(current: Pursuit, event: PursuitControl | Foll
       delete next.suppression;
       next.paused = false;
       next.status = 'waiting';
-      next.waitReason = 'ready to continue';
+      next.waitReason = RESUME_WAIT_REASON;
       break;
     case 'end':
       next.status = 'ended';

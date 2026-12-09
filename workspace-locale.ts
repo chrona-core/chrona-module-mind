@@ -17,6 +17,10 @@ export function useMindLocale() {
         date: (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value))
             ? new Date(value).toLocaleString(locale) : t('尚无记录'),
         number: (value: unknown) => typeof value === 'number' ? value.toLocaleString(locale) : t('未知'),
-        message: (value: string) => Object.hasOwn(english, value) ? t(value as Copy) : value,
+        message: (value: string) => {
+            const copy = value === 'corrected; previous execution requires reconciliation'
+                ? '已补充要求，需核对上一次执行的结果。' : value;
+            return Object.hasOwn(english, copy) ? t(copy as Copy) : copy;
+        },
     };
 }

@@ -1,3 +1,4 @@
+import { deliveryFactOutput } from './core-execution';
 import { Database } from 'bun:sqlite';
 import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -17,13 +18,18 @@ const baseline = z.object({ moduleId: id, expectedActiveHash: hash }).strict();
 const item = z.object({ name, baseline: baseline.optional(), dir: z.string().regex(/^packages\/[a-z][a-z0-9-]{0,63}\/source$/).max(180), intent, materialDigest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export const deliveryPrepareSchema = z.object({ pursuitId: id, expectedRevision: z.number().int().nonnegative(), expectedVisibilityRevision: z.number().int().nonnegative(), actionKey: z.string().min(1).max(200), author: identity, admissionId: id, requestKey: z.string().min(1).max(200), items: z.tuple([item]), criteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20) }).strict();
 export type DeliveryPrepare = z.infer<typeof deliveryPrepareSchema>;
+function stageMatches(output: unknown, expected: Pick<DeliveryPrepare['items'][0],'name'|'dir'|'materialDigest'>) {
+ if(!output||typeof output!=='object')return false;
+ const {name,dir,materialDigest}=output as Record<string,unknown>;
+ return name===expected.name&&dir===expected.dir&&materialDigest===expected.materialDigest;
+}
 const stageSelection = item.pick({ dir: true, intent: true });
 export const workerDeliverySchema = z.object({ admissionId: id, material: stageSelection }).strict();
 export function workerDeliveryMaterial(request: z.infer<typeof workerDeliverySchema>, worker: Execution, author: {moduleId:string;hash:string}) {
  const facts = worker.facts.filter(fact => fact.runId === worker.runId && fact.moduleId === author.moduleId && fact.hash === author.hash &&
-  typeof fact.target === 'object' && ['source','stage'].includes(fact.target.tool) && fact.status === 'succeeded' && fact.outputState === 'complete');
+  typeof fact.target === 'object' && ['source','stage'].includes(fact.target.tool) && fact.status === 'succeeded' && deliveryFactOutput(fact) !== undefined);
  const outputs = facts.map(fact => {
-  const value=fact.output as Record<string,unknown>|undefined;
+  const value=deliveryFactOutput(fact) as Record<string,unknown>|undefined;
   return {target:fact.target as {tool:string},output:(typeof value?.json==='string'?JSON.parse(value.json):value) as Record<string,unknown>|undefined};
  });
  const stages = outputs.filter(({target,output})=>target.tool==='stage'&&output?.dir===request.material.dir);
@@ -233,7 +239,7 @@ export class CoreDelivery {
   for(const row of rows){const r:DeliveryRecord=JSON.parse(row.body);if(r.status!=='awaiting-worker-proof'||r.withdrawn||!r.payload||r.worker.executionId!==e.id||r.worker.runId!==e.runId||!same(r.worker.principal,e.principal))continue;
    this.authorLive(r,modules);this.live(r,{subject:'delivery-settle',role:'runtime',scopes:[{}]});
    const selected=e.tools.some(t=>same(t,target(r,'stage')));if(!selected)continue;
-   const proofs=r.payload.items.map(i=>{const f=e.facts.find(f=>f.runId===e.runId&&f.moduleId===r.author.moduleId&&f.hash===r.author.hash&&same(f.target,target(r,'stage'))&&f.status==='succeeded'&&f.outputState==='complete'&&!!f.output&&typeof f.output==='object'&&same({name:(f.output as Record<string,unknown>).name,dir:(f.output as Record<string,unknown>).dir,materialDigest:(f.output as Record<string,unknown>).materialDigest},{name:i.name,dir:i.dir,materialDigest:i.materialDigest}));return f?{name:i.name,callId:f.callId,materialDigest:i.materialDigest}:null;});
+   const proofs=r.payload.items.map(i=>{const f=e.facts.find(f=>f.runId===e.runId&&f.moduleId===r.author.moduleId&&f.hash===r.author.hash&&same(f.target,target(r,'stage'))&&f.status==='succeeded'&&stageMatches(deliveryFactOutput(f),i));return f?{name:i.name,callId:f.callId,materialDigest:i.materialDigest}:null;});
    if(proofs.some(p=>p===null))continue;
    captured+=this.db.transaction(()=>{const fresh=this.get(r.id);if(fresh.withdrawn||fresh.status!=='awaiting-worker-proof')return 0;fresh.proof=proofs as DeliveryRecord['proof'];fresh.status='coordinator-ready';fresh.observation='stage proven; waiting for independent owner admission verification';this.save(fresh);return 1;}).immediate();
   }return captured;
@@ -290,7 +296,7 @@ export class CoreDelivery {
    try{
     const {items:[item],...request}=prepared.original;
     const submission={...item,materialDigest:r.materials[0]!.materialDigest};
-    raw=await this.call(target(r,'submit'),{input:{...request,item:submission}},{key:r.requestKey,expectedTarget:{moduleId:r.author.moduleId,hash:r.author.hash}});
+    raw=await this.call(target(r,'submit-admitted'),{...request,item:submission},{key:r.requestKey,expectedTarget:{moduleId:r.author.moduleId,hash:r.author.hash}});
    }catch(error){
     const failure=error as {code?:string;reason?:string}|null;
     const refused=failure?.reason==='not_dispatched'&&failure.code==='unavailable'

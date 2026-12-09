@@ -37,14 +37,14 @@ async function start(delivery: (input: Input) => unknown | Promise<unknown>, pur
         if (tool === 'overview') return wireValue({ items: pursuits, visibilityRevision: 7, settings: { learningEnabled: true } });
         if (tool === 'context') return wireValue({ understandings: [] });
         if (tool === 'applications') return wireValue([]);
-        if (tool === 'delivery') return delivery(JSON.parse(args.input));
+        if (tool === 'delivery') return delivery(args);
         throw Error('Unexpected tool: ' + tool);
     };
     lifecycle = mount(container, { call, props: { view: 'improvements' } });
     await wait(() => !!container.querySelector('.mind-deliveries') && calls.some(c => c.tool === 'delivery'));
     return calls;
 }
-const effects = (calls: Recorded[]) => calls.filter(c => c.tool === 'delivery' && ['submit', 'withdraw', 'reconcile'].includes(JSON.parse(c.args.input).operation));
+const effects = (calls: Recorded[]) => calls.filter(c => c.tool === 'delivery' && ['submit', 'withdraw', 'reconcile'].includes(c.args.operation));
 async function open(id = 'delivery-001') { container.querySelector<HTMLButtonElement>(`[aria-label="审阅交付 ${id}"]`)!.click(); await wait(() => visible().includes('Author 应用与精确版本')); }
 async function submitReview() { await open(); await click('审阅后提交此材料'); expect(button('确认提交精确材料').disabled).toBe(true); await confirm(); await click('确认提交精确材料'); }
 beforeAll(async () => {
@@ -64,7 +64,7 @@ test('loading, empty, list error and pagination use the actual owner wire', asyn
     release(wireValue({ items: [], nextCursor: null })); await wait(() => visible().includes('暂无候选改动'));
     mode = 'error'; await click('重新读取交付列表'); await wait(() => visible().includes('交付目录读取失败')); expect(visible()).not.toContain('暂无候选改动');
     mode = 'pages'; await click('重新读取交付列表'); await wait(() => !!container.querySelector('[aria-label="审阅交付 delivery-001"]')); await click('加载更多交付'); await wait(() => !!container.querySelector('[aria-label="审阅交付 delivery-002"]'));
-    expect(calls.filter(c => c.tool === 'delivery').at(-1)?.args).toEqual({ input: JSON.stringify({ operation: 'list', limit: 20, after: 'delivery-001' }) }); expect(effects(calls)).toEqual([]);
+    expect(calls.filter(c => c.tool === 'delivery').at(-1)?.args).toEqual({ operation: 'list', limit: 20, after: 'delivery-001' }); expect(effects(calls)).toEqual([]);
 });
 
 for (const [status, label] of [['failed', '提交失败'], ['rejected', '交付已被拒绝']] as const) {
@@ -98,7 +98,7 @@ test('rejected detail renders the original receipt and reconciles without offeri
     expect(effects(calls)).toEqual([]);
     await click('查询原提交回执');
     await wait(() => visible().includes('已核对交付记录；状态以原回执为准'));
-    expect(effects(calls).map(c => JSON.parse(c.args.input))).toEqual([{ operation: 'reconcile', id: record.id }]);
+    expect(effects(calls).map(c => c.args)).toEqual([{ operation: 'reconcile', id: record.id }]);
 });
 
 test('an immediate rejected submit receipt resolves the same request', async () => {
@@ -109,7 +109,7 @@ test('an immediate rejected submit receipt resolves the same request', async () 
     await wait(() => visible().includes('receipt-original'));
     expect(visible()).toContain('交付已被拒绝');
     expect(visible()).not.toContain('原提交的结果尚不确定');
-    expect(effects(calls).map(c => JSON.parse(c.args.input).operation)).toEqual(['submit']);
+    expect(effects(calls).map(c => c.args.operation)).toEqual(['submit']);
 });
 
 for (const mismatch of ['rejected-without-receipt', 'rejected-pending-receipt', 'submitted-rejected-receipt', 'failed-with-receipt'] as const) {
@@ -136,7 +136,7 @@ test('manual submit reviews frozen actual detail and sends only operation plus o
     for (const exact of [author.moduleId, author.hash, materialDigest, 'pursuit-original', 'packages/timetable/source', '读取公共时刻表', '保留用户原有提醒', '实际查到下一班车并核验', 'timetable']) expect(review).toContain(exact);
     await click('审阅后提交此材料'); expect(effects(calls)).toEqual([]); button('确认提交精确材料').click(); expect(effects(calls)).toEqual([]);
     await confirm(); await click('确认提交精确材料'); await wait(() => visible().includes('receipt-original'));
-    expect(effects(calls)).toEqual([{ tool: 'delivery', args: { input: JSON.stringify({ operation: 'submit', id: 'delivery-001' }) } }]);
+    expect(effects(calls)).toEqual([{ tool: 'delivery', args: { operation: 'submit', id: 'delivery-001' } }]);
     expect(visible()).toContain('启用后仍须核对实际效果'); expect(buttons().some(b => b.textContent?.includes('确认提交精确材料'))).toBe(false);
 });
 
@@ -146,7 +146,7 @@ test('a thrown submit switches the global pending request to reconcile, never re
     await wait(() => !!container.querySelector(`[aria-label="审阅交付 ${record.id}"]`)); await submitReview(); await wait(() => visible().includes('原提交的结果尚不确定'));
     expect(buttons().some(b => b.textContent?.trim() === '重试原请求')).toBe(false); await click('查询原提交回执'); await wait(() => visible().includes('原回执暂不可读'));
     await click('查询原提交回执'); await wait(() => visible().includes('receipt-original'));
-    expect(effects(calls).map(c => JSON.parse(c.args.input))).toEqual([{ operation: 'submit', id: record.id }, { operation: 'reconcile', id: record.id }, { operation: 'reconcile', id: record.id }]); expect(visible()).not.toContain('原提交的结果尚不确定');
+    expect(effects(calls).map(c => c.args)).toEqual([{ operation: 'submit', id: record.id }, { operation: 'reconcile', id: record.id }, { operation: 'reconcile', id: record.id }]); expect(visible()).not.toContain('原提交的结果尚不确定');
 });
 
 test('loaded unknown records offer reconcile only and exact activation still awaits original goal proof', async () => {
@@ -154,7 +154,7 @@ test('loaded unknown records offer reconcile only and exact activation still awa
     const calls = await start(p => { if (p.operation === 'list') return wireValue({ items: [summary(record)], nextCursor: null }); if (p.operation === 'reconcile') { record = submitted(record); record.receipt!.members[0]!.selected = true; record.receipt!.members[0]!.status = 'approved'; record.receipt!.state = 'approved'; record.directory = [{ id: 'timetable-real', name: 'timetable', status: 'active', activeHash: '1'.repeat(40) }]; } return wireValue(record); });
     await wait(() => !!container.querySelector(`[aria-label="审阅交付 ${record.id}"]`)); await open(); expect(buttons().some(b => b.textContent?.includes('审阅后提交'))).toBe(false);
     await click('查询原提交回执'); await wait(() => visible().includes('精确版本已激活；原目标仍待核验'));
-    expect(effects(calls).map(c => JSON.parse(c.args.input))).toEqual([{ operation: 'reconcile', id: record.id }]);
+    expect(effects(calls).map(c => c.args)).toEqual([{ operation: 'reconcile', id: record.id }]);
 });
 
 test('withdrawal scrubs reviewed source and leaves unknown reconciliation with honest deferred cleanup', async () => {
@@ -163,7 +163,7 @@ test('withdrawal scrubs reviewed source and leaves unknown reconciliation with h
     await wait(() => !!container.querySelector(`[aria-label="审阅交付 ${record.id}"]`)); await open(); await click('撤回交付材料'); expect(button('确认撤回交付').disabled).toBe(true); await confirm(); await click('确认撤回交付');
     await wait(() => visible().includes('源码路径、改动意图和验收条件已撤回')); expect(visible()).not.toContain('packages/timetable/source'); expect(visible()).not.toContain('实际查到下一班车并核验'); expect(visible()).toContain('清理仍待完成'); expect(visible()).toContain('原提交仍未知');
     await click('查询原提交回执'); await wait(() => visible().includes('receipt-original')); expect(visible()).not.toContain('packages/timetable/source');
-    expect(effects(calls).map(c => JSON.parse(c.args.input))).toEqual([{ operation: 'withdraw', id: record.id }, { operation: 'reconcile', id: record.id }]);
+    expect(effects(calls).map(c => c.args)).toEqual([{ operation: 'withdraw', id: record.id }, { operation: 'reconcile', id: record.id }]);
 });
 
 test('late detail versions cannot replace a newer selection or retain prior confirmation', async () => {
@@ -217,7 +217,7 @@ test('unknown local submit can be withdrawn even while the original receipt is u
     expect(button('撤回交付材料').disabled).toBe(false); await click('撤回交付材料'); await confirm(); await click('确认撤回交付');
     await wait(() => visible().includes('源码路径、改动意图和验收条件已撤回')); expect(visible()).toContain('原提交仍未知'); expect(visible()).toContain('清理仍待完成'); expect(visible()).not.toContain('packages/timetable/source');
     expect(button('查询原提交回执').disabled).toBe(false);
-    expect(effects(calls).map(c => JSON.parse(c.args.input).operation)).toEqual(['submit', 'reconcile', 'withdraw']);
+    expect(effects(calls).map(c => c.args.operation)).toEqual(['submit', 'reconcile', 'withdraw']);
 });
 
 test('loaded unknown query failure also permits same-id withdrawal without granting another submit', async () => {
@@ -230,7 +230,7 @@ test('loaded unknown query failure also permits same-id withdrawal without grant
     });
     await wait(() => !!container.querySelector(`[aria-label="审阅交付 ${record.id}"]`)); await open(); await click('查询原提交回执'); await wait(() => visible().includes('回执离线'));
     await click('撤回交付材料'); await confirm(); await click('确认撤回交付'); await wait(() => visible().includes('源码路径、改动意图和验收条件已撤回'));
-    expect(effects(calls).map(c => JSON.parse(c.args.input).operation)).toEqual(['reconcile', 'withdraw']);
+    expect(effects(calls).map(c => c.args.operation)).toEqual(['reconcile', 'withdraw']);
 });
 
 test('withdraw result must preserve an unknown original command until an exact receipt resolves it', async () => {

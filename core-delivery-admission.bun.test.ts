@@ -31,12 +31,13 @@ test('update handoff proof binds exact existing module and active version, inclu
  }finally{f.close();}
 });
 
-test('automatic Author admission is captured from the selected tool result and bound to its version',()=>{
+for(const outputState of ['complete','omitted']) test(`automatic Author admission stays bound to the selected tool and version with ${outputState} output`,()=>{
  const f=fixture();try{
   const target={moduleId:f.record.author.moduleId,tool:'stage'};
   f.e.tools=[target];
   const original=f.e.facts[0]!;
-  f.e.facts=[{...original,target,moduleId:target.moduleId,hash:'different',output:{admission:original.output}}];
+  const proof={admission:original.output};
+  f.e.facts=[{...original,target,moduleId:target.moduleId,hash:'different',outputState,output:outputState==='complete'?proof:null,receipt:outputState==='omitted'?proof:undefined}];
   f.journal.save(f.e);expect(f.proof.capture(f.e)).toBe(0);
   f.e.facts[0]!.hash=f.record.author.hash;
   f.journal.save(f.e);expect(f.proof.capture(f.e)).toBe(1);

@@ -9,15 +9,22 @@ export async function readCapabilities(call:CoreCall){
  if(p.nextCursor&&seen.has(p.nextCursor))throw Error('Tool directory cursor repeated');cursor=p.nextCursor??undefined;if(cursor)seen.add(cursor);}while(cursor);
  return {modules,tools,capturedAt:new Date().toISOString(),readiness:'Directory is discovery only; configuration and actual invocation results are independent evidence'};
 }
+type MindDirectory = Pick<Awaited<ReturnType<typeof readCapabilities>>, 'modules' | 'tools'>;
+
 /** Pure reads and current-run material preparation. Effectful app operations go through concrete mind.action adapters. */
-export function selectMindTools(capabilities:Capability[],selfId:string,mode:'understand'|'pursuit'|'investigation'|'development'){
+export function selectMindTools(directory:MindDirectory,selfId:string,mode:'understand'|'pursuit'|'investigation'|'development'){
  const self=mode==='understand'?['context','detail','remember','pursue','control','feedback']:
   ['context','detail','artifact','progress','action','applications',...(mode==='development'?['delivery-prepare']:[])];
- const selected:Target[]=self.map(tool=>({moduleId:selfId,tool}));
+ const selected:Target[]=self.map(tool=>({moduleId:selfId,tool,direct:true}));
  const system=new Set(['modules.list','modules.describe','modules.health','modules.receipt','agent.providers']);
- for(const c of capabilities){if(!c.available)continue;if(typeof c.target==='string'){if(system.has(c.target))selected.push(c.target);continue;}
-  if(c.module==='author'&&mode==='development'&&['template','prepare','export','import','validate','read','write','list','stage','source','receipt'].includes(c.name))selected.push(c.target);
-  // A read-looking name does not establish effect safety. Other apps require a reviewed concrete adapter.
+ for(const capability of directory.tools){
+  if(capability.available&&typeof capability.target==='string'&&system.has(capability.target))selected.push(capability.target);
+ }
+ if(mode==='development'){
+  const author=directory.modules.find(m=>m.name==='author'&&m.status==='active'&&m.activeHash&&typeof m.id==='string');
+  if(author)for(const tool of ['template','export','import','validate','read','write','list','stage','source','receipt']){
+   selected.push({moduleId:String(author.id),tool});
+  }
  }
  const unique=[...new Map(selected.map(t=>[JSON.stringify(t),t])).values()];if(unique.length>100)throw Error('Required tool set exceeds 100; select a narrower pursuit stage');return unique;
 }
