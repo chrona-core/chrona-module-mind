@@ -147,7 +147,8 @@ async function register(){
  try{
   if(!pagesReady&&chrona.dependencies['web']){
    const javascript=readFileSync(join(chrona.paths.module,'dist/workspace.js'),'utf8'),css=readFileSync(join(chrona.paths.module,'dist/workspace.css'),'utf8');
-   await chrona.call({moduleId:chrona.dependencies.web,tool:'page-set'},{id:'main',title:'Mind',description:'跟踪跟进事项、核对改进结果并管理偏好与记忆。',icon:'brain',layout:'document',javascript,css,props:{view:'overview',moduleId:self().moduleId},tools:TOOLS});
+   await chrona.call({moduleId:chrona.dependencies.web,tool:'page-set'},{id:'main',title:'Mind',description:'跟踪跟进事项、核对改进结果并管理偏好与记忆。',
+    localizations:{en:{description:'Track follow-ups, review improvements, and manage preferences and memories.'}},icon:'brain',layout:'document',javascript,css,props:{view:'overview',moduleId:self().moduleId},tools:TOOLS});
    pagesReady=true;
   }
  }catch(error){log('page_registration_failed',error);}finally{maintaining=false;}
