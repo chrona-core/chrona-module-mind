@@ -1,61 +1,59 @@
-# Mind — 正在替你留意和推进
+# Mind
 
-新版产品与接口设计见 `plans/029-mind-redesign/design.md` 和 `contracts.md`。Mind 是普通应用：理解真实使用情况，持续推进明确目标，并用实际证据核对成果。页面安装、来源文本与模型输出都不能授予权限。
+Mind observes how you use Chrona, advances explicit goals, and checks results against evidence. See `plans/029-mind-redesign/design.md` and `contracts.md` for the product and interface design. Mind runs as a regular app. Authority comes from the host, independently of installed pages, source text, and model output.
 
-## 新版可执行界面
+## Workbench
 
-`browser-entry.tsx` 导出 Web SDK 的 `defineChronaPage` 页面，由 Web 在同一 React 树内挂载。`ui-views/` 使用 `@chrona/web-ui`，`mind.css` 由 Web 按应用和修订限定作用域。入口通过 `page-set` 注册工作台和嵌入式设置，组件通过宿主调用 Mind 工具。`mind.updated` 触发查询刷新，待办、审批和结果变化同时刷新 Today。
+`browser-entry.tsx` exports a `defineChronaPage` page that Web mounts in its React tree. `ui-views/` uses `@chrona/web-ui`, and Web scopes `mind.css` by app and revision. The entry point registers the workbench and embedded settings through `page-set`. Components call Mind tools through the host. `mind.updated` refreshes queries, and changes to tasks, approvals, or results also refresh Today.
 
-`bun run build` 使用共享 `@chrona/web-ui/build-page` 写入 `dist/workspace.js` 和 `dist/workspace.css`。浏览器依赖由 Web 的 import map 提供。开发环境中的 `bunx tsc --noEmit` 读取 `@chrona/web-ui` SDK 类型（开发目录由上层 `node_modules` 提供，Author 导出工作区由 `.chrona/web-ui` 提供）。
+`bun run build` uses `@chrona/web-ui/build-page` to write `dist/workspace.js` and `dist/workspace.css`. Browser dependencies come from Web's import map. `bunx tsc --noEmit` reads shared SDK types from the parent `node_modules` in development and `.chrona/web-ui` in Author exports.
 
-界面包含四个入口：
+- **Workbench** shows up to three items each for decisions, improvements in progress, and recent results. Open Improvements for the full list.
+- **Improvements** manages changes to existing apps and the creation of new apps. Filter by state, pause, add context, end an item, or inspect candidate material and the original receipt.
+- **Memory** lets you search sourced preferences and inferences, correct them, or forget them. App feedback can identify the app and affected page.
+- **Settings** covers learning and background scope, triage and main models, budgets, and notifications. Source and technical authorization details are fetched when expanded.
 
-- **工作台**：需要决定、正在改进、最近完成各展示最多三项；详细列表在“改进”。
-- **改进**：统一管理已有应用修改和新应用制作，支持状态筛选、暂停、补充、结束；候选材料和原回执在这里审阅。
-- **记忆**：检索有出处的偏好与推断，纠正、遗忘；应用反馈可以选择应用和问题页面。
-- **设置**：学习与后台范围、整理模型和主模型、预算、通知；来源和技术授权折叠展示，打开后才读取。
+Web's page feedback sends the app, revision, and path to Mind so the user can write and confirm feedback. Page content, query parameters, and unsent drafts stay local. Feedback tracks an ongoing improvement. Choosing Still Unresolved after completion reopens the original item with the new evidence.
 
-Web 的“反馈此页”将页面实际应用、版本和路径带入 Mind，由用户填写并确认提交；不自动发送页面内容、查询参数或未发送草稿。反馈形成同一个持续改进事项；完成后的“仍未解决”重新打开原事项，保留新反馈依据。
+### Prompts and observation gaps
 
-### 提示词与观测缺口
+Runtime prompts in `prompts/` cover shared guidance, understanding, triage, continuation, verification, and semantic admission. Prompts ship with Mind. `bun run debug-prompt list` shows replay scenarios. Run a scenario to print its final prompt, or add `--model provider/model` to run an isolated replay through a configured Provider. Replay uses local fixtures and leaves Mind and other apps untouched.
 
-Mind 的运行提示词位于 `prompts/`，按共享指导、理解、整理、工作接续、成果核验和语义准入拆分。提示词随 Mind 版本发布，不从独立中心服务读取。`bun run debug-prompt list` 列出回放场景，直接运行场景会打印最终提示词，追加 `--model provider/model` 可调用已配置 Provider 做一次隔离回放。回放工具只使用本地替身，不会调用 Mind 或修改应用。
+Mind classifies foreground Chat runs as active, ended, or unknown. Unknown or persistently missing end signals appear in `health.observationGaps`. Other apps can report successful, failed, or unknown operations through `mind.observe`. Mind uses those reports alongside user feedback and runtime state to decide whether to advance an improvement.
 
-Mind 会把 Chat 前台状态分为进行中、已结束和未知。未知或持续缺失的结束信号会出现在 `health.observationGaps`，作为模块观测问题的证据。其他应用可通过 `mind.observe` 报告自己的成功、失败和未知操作，Mind 再结合用户反馈、运行状态和应用报告判断是否推进改进。
+### Triage and app observations
 
-### 分级整理与应用来源
+`mainModel` and `mainProviderId` select the main model for work and independent semantic verification. Empty values inherit the defaults.
 
-`mainModel` 和 `mainProviderId` 用于主工作和独立语义核对。留空沿用默认配置。
+Mind deduplicates events by source ID and batches them. User messages and corrections go directly to the main model. The triage model reviews app operation records and returns summaries, source evidence references, and `investigate/defer/uncertain`. A valid result must come from a successful tool receipt from the current run. If it is unavailable, Mind uses the main model. Deferred batches are reviewed daily and can be reviewed manually. Turning off triage stops filtering. Triage runs for up to three minutes. An unknown stop retains the execution slot. Both models share the background execution budget and queue. Run counts are visible and cost stays unknown without reliable metering. Native Provider permissions remain in effect regardless of tool selection.
 
-代码先以来源事件 ID 去重并合批。用户消息与纠正直接进入主模型；整理模型仅处理应用操作记录，输出摘要、原始证据引用及 `investigate/defer/uncertain`。结果必须来自当前真实执行的成功工具回执；没有合法结果就回到主模型。暂缓批次每日复查，也可手动核对；关闭整理模型后不继续过滤。整理执行最长三分钟，未知停止仍占用原执行槽位；两类模型共用既有后台执行预算及队列，次数可见；未取得可靠计量时费用保持未知。Provider 原生权限不因工具选择缩小。
+An app with `mind.observe` declared in its approved revision can report its own bounded operation as `{input: JSON.stringify({eventId,operation,outcome:'succeeded'|'failed'|'unknown',detail?,page?})}`. Identity and revision come from the actual caller. Apps report only their own activity and cannot assert user authorization. A stable `eventId` deduplicates reports. Pausing learning rejects new reports. Source events follow the standard retention and forgetting rules. Triage summaries are used for later routing and removed after 30 days or when their source is withdrawn. Apps must integrate explicitly to have their activity observed.
 
-应用可在其批准版本声明 `mind.observe` 后报告自身有界操作：`{input: JSON.stringify({eventId,operation,outcome:'succeeded'|'failed'|'unknown',detail?,page?})}`。身份和版本取实际调用者，不能代报其他应用或声称用户授权。稳定 eventId 去重，暂停学习拒绝新摄入。原始事件沿用现有保留与遗忘机制；整理摘要仅供后续分流，30 天或来源撤回时清理。其他应用需主动接入，接口存在不代表全系统操作已被采集。
+### Updating existing apps
 
-### 修改已有应用
+For an update, `delivery.prepare.items[]` includes `baseline:{moduleId,expectedActiveHash}`. Omit the baseline for a new app. Admission evidence, the pre-submit directory, and the original receipt must identify the same target and revision. This prevents a stale candidate from overwriting a later revision. Mind, Chat, Web, Author, and other regular apps are eligible update targets. The kernel is outside this scope.
 
-`delivery.prepare.items[]` 更新已有应用时携带 `baseline:{moduleId,expectedActiveHash}`；新增应用不传 baseline。准入证明、提交前目录及原回执均核对相同目标和版本，阻止过期候选覆盖新版本。Mind、Chat、Web、Author 等普通应用可作为更新目标；kernel 不在范围内。
+The current Agent exports the source, edits it, and runs checks. Author transports the exact material, and the existing lifecycle coordinator handles approval, draining, and activation. Before updating itself, Mind must finish its current execution and hand off to the external lifecycle. Self-update acceptance requires test evidence. `autoSubmit` submits candidates automatically. Approval and installation still follow the normal lifecycle, and Mind continues to reconcile the original target.
 
-当前 Agent 导出已有源码、修改和检查，Author 运输精确材料，现有生命周期协调者负责审批、排空和激活。Mind 自更新必须先完成当前执行和交接，由外部生命周期接管；没有测试证明时不声称已完成自更新验收。`autoSubmit` 只自动提交候选，不等于批准或安装。启用后继续核对原目标。
+### Continuing work and verifying results
 
-### 开发接续与成果核验
+Background development has a ten-minute active window. Triage stays at three minutes. Before a Run ends, it can use `mind.action` to save the actual working directory, modified material, checks, and next step, then publish progress with result references and `nextStep`. The runtime restores context from earlier results and candidates, including the last failure reason and original effect identity. New progress that still needs work or a failed independent check can trigger another attempt on the same goal. Identical inputs get at most three attempts, with one- and five-minute waits. A different result ID with identical content counts as the same progress. User decisions, permissions, and external waits still require resolution. Unknown effects are reconciled using the original receipt.
 
-后台开发使用十分钟活动窗口；整理操作记录仍为三分钟。当前 Run 在结束前可用 `mind.action` 保存实际工作目录、修改材料、检查结果和下一步，再提交带成果引用及 `nextStep` 的进展。运行时从已有成果与候选中恢复接续上下文，带回上次失败原因和原效果身份；不要求模型从头重建。新成果且仍需继续，或者独立核验未通过时，沿用同一目标安排修复；相同输入最多三次尝试，间隔一分钟、五分钟。相同内容换一个成果 ID 不算新进展。用户决定、权限和外部等待不会因此自动继续；未知效果仍查询原回执。
+The eight-per-day automatic improvement limit applies only to automatic improvements. All background work shares the 24-start daily budget. Turning off `autoSubmit` stops new automatic submissions and keeps tracking ones already sent with their original receipts. A confirmed pre-send failure or explicit candidate rejection unblocks the item and preserves the reason. A lost response or unproven submission stays unknown.
 
-自动改进每天八次的上限只限制自动改进，不挡住用户明确任务。所有后台执行继续共享每日二十四次启动预算。`autoSubmit` 只控制新的自动提交；关闭后仍跟踪已经发出的交付及原回执。发送前已确定失败或候选明确拒绝后释放事项阻塞，保留原因；传输丢失或无法证明未发生的提交不冒充失败。
+The Agent's `detail` tool returns a result index. Small documents have an `artifact` response with the full body. Large ones return `artifact-manifest`. Read from `{ref,offset:0}` and follow `nextOffset` until it is `null`. Offsets use UTF-16 code units and chunk boundaries preserve surrogate pairs. Independent verification checks each actual tool response against the durable body. Verification requires the full content, including when a digest is available. Reads and verdicts share the verification's tool-call budget. If it is exceeded, the reason explains why the candidate's scope needs to shrink.
 
-Agent 的 `detail` 返回成果索引。小文档的 `artifact` 直接返回正文；大文档返回 `artifact-manifest`，随后以 `{ref,offset:0}` 开始，按每段 `nextOffset` 读到 `null`。offset 使用 UTF-16 字符位置，分段不会拆开代理字符对。独立核验核对每一段的真实工具结果与持久正文；只读摘要或提供摘要散列不能通过。单次核验的完整读取和 verdict 仍受工具调用预算约束，超出时返回具体原因供缩小候选成果范围。
+Results render a Markdown subset as escaped React text, including headings, lists, code blocks, emphasis, and safe links. Raw HTML stays inert and a plain-text view is available. The page and owner can still read the full `body` and `format`.
 
-成果以转义后的 React 文本节点渲染 Markdown 子集，支持标题、列表、代码块、强调与安全链接；原始 HTML 不执行，可切换纯文本。页面与 owner 仍可读取完整 `body` 和 `format`。
+## Host tool contract
 
-## 宿主工具合同
+Successful responses use `{ json: string }`, which decodes to an object. Errors can return `{error:{code,message}}`, and transport failures can throw. Tool names are relative to the current Mind app.
 
-所有返回均为 `{ json: string }`，字符串解码后为对象。错误可返回 `{error:{code,message}}` 对象；传输失败可抛出异常。工具名相对于当前 Mind 应用，无需手动添加前缀。
-
-| 工具 | UI 参数 |
+| Tool | UI parameters |
 | --- | --- |
-| `overview` | 初始 `{}`；存在下一页时 `{after}` |
-| `detail` | `{id}`；协调层解析对象种类并补充证据与文档 |
-| `settings` | 读取 `{}`；保存 `{patch: JSON.stringify(变更字段), revision}` |
+| `overview` | `{}` on the first request, `{after}` for another page |
+| `detail` | `{id}`. The coordinator resolves the kind and adds evidence and documents. |
+| `settings` | `{}` to read, `{patch: JSON.stringify(changes), revision}` to save |
 | `context` | `{query, scope:{projectId?,sessionId?}, limit:50, maxBytes:32768}` |
 | `control` | `{input: JSON.stringify({kind,id,expectedRevision,operation,value?,completionCriteria?,...mutation})}` |
 | `feedback` | `{input: JSON.stringify({targetKind,targetId,expectedRevision,value,scope,...mutation})}` |
@@ -64,26 +62,22 @@ Agent 的 `detail` 返回成果索引。小文档的 `artifact` 直接返回正�
 | `pursue` | `{input: JSON.stringify({semanticKey,expectedRevision:0,goal,completionCriteria,scope:{},reason:'explicit-goal',evidenceRefs:[],understandingRefs:[],...mutation})}` |
 | `check` | `{}` |
 
-`mutation` 是 `{actionKey, expectedVisibilityRevision}`。UI 使用 overview 的撤回版本；对象操作还使用详情中的 revision。用户身份与权限由宿主提供，不能从工具 JSON 获取。控制操作为 `pause/resume/end/correct`，暂停由独立 `paused` 字段表示。
+`mutation` is `{actionKey, expectedVisibilityRevision}`. The UI takes the revocation revision from the overview and the object revision from its details. User identity and authority come from the host. The control operations are `pause/resume/end/correct`, with pause represented by its own `paused` field.
 
-写请求响应丢失时，UI 保留原始输入与完整请求，阻止其他写入，只提供显式“重试原请求”。同一请求重试使用同一 actionKey 与参数。已编码的确定性拒绝会解除锁定，允许刷新版本后重新提交；不会把响应丢失当作操作失败。`compacted/forgotten` 回执不会冒充新写入成功。
+## Coordinator integration
 
-遗忘有明确确认、焦点圈定、取消与 Escape 操作。成功后清空缓存并使未完成的旧读取失效。清理完成范围以服务回执为准，不承诺删除 Chat、Provider、外部消息或完成司法级擦除。暂停、结束和遗忘均不会把“已请求停止”显示成“原执行已确认停止”。
+- The public `settings` input contains only `patch/revision`. The coordinator supplies a stable idempotency identity and the current revocation revision before calling Core. A retry of the same patch and revision after an unknown outcome must keep its identity.
+- `CoreSettings` has no `dailyRunLimit/dailyOpportunityLimit/dailyNotificationLimit`. If budget editing is exposed, the coordinator projects the actual settings and routes changes to the executor configuration. The UI indicates when editable budgets are unavailable.
+- Preserve known error codes such as `CONFLICT/FORBIDDEN/INVALID_INPUT`. If the host converts an error to a generic `Error` without a code, the UI treats the result as unknown.
+- The overview can return Core's `items/next/settings/visibilityRevision` directly and add `health/budget/sources/capabilities`. Details accept the original object or `{item|pursuit|understanding,evidence,artifacts,unknowns}`. Missing evidence bodies are fetched by reference. Partial failures appear in the UI.
 
-## 协调层接入注意
-
-- `settings` 的公开参数只有 `patch/revision`。协调层须提供稳定幂等身份和当前撤回版本，再调用 Core；不能要求 UI 发送未声明字段。未知响应后的同一 patch/revision 重试必须保持同一身份。
-- CoreSettings 当前没有 `dailyRunLimit/dailyOpportunityLimit/dailyNotificationLimit`。若开放预算编辑，协调层须投影实际配置并分流到执行器配置；不能直接把未知字段传给 Core。当前缺失时界面明确说明未提供可修改预算。
-- 保留确定性错误码，如 `CONFLICT/FORBIDDEN/INVALID_INPUT`；若宿主把错误转为无 code 的普通 Error，UI 会按结果未明处理。
-- overview 可直接返回 Core 的 `items/next/settings/visibilityRevision`，并补充 `health/budget/sources/capabilities`。详情支持原始对象或 `{item|pursuit|understanding,evidence,artifacts,unknowns}`；缺少证据正文时会按引用读取，部分失败明确展示。
-
-## 本地验证
+## Local verification
 
 ```sh
 bun run packages/engine/src/modules/steward/applications/mind/build.ts
 bun test packages/engine/src/modules/steward/applications/mind/workspace-ui.bun.test.ts
 ```
 
-测试复用已有 Chat 的 Happy DOM 依赖；构建使用工作区已有 React 与 ReactDOM。DOM 用例验证用户可见的加载、空态、读失败恢复、Markdown/纯文本、真实文档字段、控制和反馈、遗忘确认与焦点、旧响应失效、结果未明的同键重试、确定性冲突、设置 revision、项目/会话检索、补充目标及卸载清理。其中一个用例接入临时 SQLite 的真实 Core 服务，走通提交目标、暂停、保存理解和遗忘；不调用真实模型、外部服务、账号或通知。
+The tests use Chat's Happy DOM dependency. The build uses the workspace's React and ReactDOM. DOM tests cover loading, empty states, recovery from read failures, Markdown and plain text, document fields, controls and feedback, forget confirmation and focus, stale responses, same-key retry after an unknown outcome, conflicts, settings revisions, project and conversation search, adding goal context, and cleanup on unmount. One case uses the real Core service with temporary SQLite to submit a goal, pause it, save an understanding, and forget it. The suite uses no live models, external services, accounts, or notifications.
 
-实际浏览器验收由页面协调层执行，建议尺寸为 1440×900、1024×768、390×844，检查页面水平溢出、可读结果、设置和移动端确认框。DOM 测试与构建通过不等同于浏览器视觉验收、真实模型接入或部署。
+The page coordinator verifies the actual browser experience. Suggested viewports are 1440×900, 1024×768, and 390×844. Check horizontal overflow, readable results, settings, and mobile confirmation dialogs. Browser visuals, live models, and deployment are outside the DOM and build checks.
