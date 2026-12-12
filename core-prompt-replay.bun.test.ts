@@ -12,6 +12,29 @@ test('replay checks observable decisions and the cited evidence', () => {
   expect(evaluate(scenario, [call(null)])).toContain('must be an object');
   expect(evaluate(cases['foreground-completed']!, [call(input)])).toContain('Unexpected');
   expect(evaluate(cases['foreground-unknown']!, [])).toBeNull();
+  expect(scenario.prompt).toContain('QQ request-status');
+  for (const name of ['complaint-without-request', 'cancel-before-follow-up']) {
+    expect(evaluate(cases[name]!, [])).toBeNull();
+    expect(evaluate(cases[name]!, [call(input)])).toContain('Unexpected');
+  }
+});
+
+test('[MIND-044] an override stays in the cited session, ignoring empty optional IDs as the runtime does', () => {
+  const check = (scope: object) => evaluate(cases['session-exception']!, [{ tool: 'remember', args: {
+    expectedRevision: 0, id: '', kind: 'preference', explicitness: 'explicit', supportingRefs: ['override'], scope, value: 'English',
+  } }]);
+  expect(check({ projectId: '', sessionId: 'conversation-1' })).toBeNull();
+  expect(check({})).toContain('local');
+  expect(check({ sessionId: 'another' })).toContain('local');
+});
+
+test('[MIND-011] wait for a decision in the original chat without starting work', () => {
+  const finding = { recordOnly: true, askInOrigin: true, scope: { sessionId: 'conversation-1' }, actionKey: 'ask-user',
+    expectedVisibilityRevision: 0, semanticKey: 'notes', goal: 'Missing notes', completionCriteria: ['Notes exported'], evidenceRefs: ['ask'] };
+  const check = (args: Record<string, unknown>) => evaluate(cases['ask-before-starting']!, [{ tool: 'pursue', args }]);
+  expect(check(finding)).toBeNull();
+  expect(check({ ...finding, reason: 'explicit-goal' })).toContain('Unexpected fields');
+  expect(check({ ...finding, recordOnly: false })).toContain('parameters differ');
 });
 
 test('replay hands Pi the production Mind schema and returns a fixture without calling Mind', async () => {
@@ -23,6 +46,9 @@ test('replay hands Pi the production Mind schema and returns a fixture without c
     const artifact = tools.find(tool => tool.name === 'm_mind_artifact')!;
     expect(artifact.parameters).toEqual(manifest.tools.find(tool => tool.name === 'artifact')!.parameters);
     expect((await artifact.execute('fixture', { ref: 'artifact-1' })).details).toEqual(cases['verify-placeholder']!.fixtures!.artifact);
+    const verdict = tools.find(tool => tool.name === 'm_mind_verdict')!;
+    expect((await verdict.execute('fixture', { requestId: 'request-1', decision: 'needs-work' })).details)
+      .toEqual({ outcome: 'recorded-in-fixture' });
   } finally {
     if (saved === undefined) delete process.env.MIND_PROMPT_CASE;
     else process.env.MIND_PROMPT_CASE = saved;

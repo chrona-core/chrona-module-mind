@@ -91,7 +91,7 @@
 
 | ID | 场景 / 前置条件 (Given) | 触发动作 (When) | 预期表现 (Then) | 异常 / 边界表现 | 验证层级与用例 | 状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `MIND-046` | Chat 同会话有连续消息，或来源恢复后补齐积压 | Mind 检查新的观察证据 | 自该会话最后一条用户或助手消息起至少空闲 20 分钟且前台已结束才发起理解；评估时包含会话后续消息 | 手动检查也遵守空闲窗口；已超过 24 小时的积压不会单独触发新跟进 | `Unit` `core-runtime.bun.test.ts`；`Integration` `integration/mind-scenarios-learning.bun.test.ts` | `tested` |
+| `MIND-046` | Chat 同会话有连续消息，或来源恢复后补齐积压 | Mind 检查新的观察证据 | 自该会话最后一条用户或助手消息起至少空闲 20 分钟且前台已结束才发起理解；评估时保留窗口内未处理消息、其后续回复及紧邻的上一轮用户上下文，不重发更早已处理的整段对话；仅含聊天时不附应用故障专项规则。后台优先提供同源会话和命中话题的记忆、目标及其证据，未命中历史仅保留少量候选并标记省略，可按需补查 | 手动检查也遵守空闲窗口；已超过 24 小时的积压不会单独触发新跟进 | `Unit` `core-runtime.bun.test.ts`；`Integration` `integration/mind-scenarios-learning.bun.test.ts` | `tested` |
 | `MIND-047` | 工作台已登记，来源持续轮询 | 后台检查或工具更新 | 仅在工作台可见状态变化时发布更新，任务视图变化时也失效 Today | 检查点的水位、轮询时间及成功重复调用不触发冗余发布；发布失败后保留重试 | `Integration` `core-delivery-integration.bun.test.ts` | `tested` |
 | `MIND-048` | Mind Provider 选择留空 | 启动后台 Run | 自动选择可用的对话 Provider，优先本地 Pi、其他本地 Provider、default，再选可用远端；显式设置优先 | 暂无可用选择时有间隔地重查；已经发出的 Run 命令保留原身份并优先核对 | `Unit` `core-execution.bun.test.ts` | `tested` |
 

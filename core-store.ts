@@ -37,6 +37,7 @@ type RetractionWork = RetractionOptions & {
 type ContextCollection = {
   limit: number; maxBytes: number; query: string; applies: (item: { scope: Scope }) => boolean;
   readable: (scope: Scope) => boolean; includeCompleted?: boolean; includeEndedFollowUps?: boolean; excludePursuitId?: string;
+  relatedEvidence?: (evidence: CoreRecords['evidence']) => boolean;
   evidenceFilter?: (evidence: CoreRecords['evidence']) => boolean;
 };
 type ContextCandidate = {
@@ -264,7 +265,17 @@ export class CoreTransaction {
     const result: ContextResult = { revision: this.meta().revision, visibilityRevision: this.meta().visibilityRevision,
       understandings: [], pursuits: [], evidence: [], feedback: [], checkpoints: [], unknowns: [], truncated: false };
     this.contextCoverage(result);
-    candidates.forEach(candidate => this.addContextRecord(result, candidate, options));
+    const { relatedEvidence } = options;
+    if (relatedEvidence) {
+      // Keep same-conversation and topical records first. Short follow-ups may share no words.
+      const fallback: ContextCandidate[] = [];
+      for (const candidate of candidates) {
+        if (candidate.evidence.some(relatedEvidence) || candidate.score > 0) this.addContextRecord(result, candidate, options);
+        else fallback.push(candidate);
+      }
+      for (const candidate of fallback.slice(0, 3)) this.addContextRecord(result, candidate, options);
+      if (fallback.length > 3) result.truncated = true;
+    } else candidates.forEach(candidate => this.addContextRecord(result, candidate, options));
     const { evidenceFilter } = options;
     if (evidenceFilter) {
       const checkpoints = this.list('checkpoint');

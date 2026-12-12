@@ -17,7 +17,7 @@ Web's page feedback sends the app, revision, and path to Mind so the user can wr
 
 ### Prompts and observation gaps
 
-Runtime prompts in `prompts/` cover shared guidance, understanding, triage, continuation, verification, and semantic admission. Prompts ship with Mind. `bun run debug-prompt list` shows replay scenarios. Run a scenario to print its final prompt, or add `--model provider/model` to run an isolated replay through a configured Provider. Replay uses local fixtures and leaves Mind and other apps untouched.
+Runtime prompts in `prompts/` cover shared guidance, understanding, triage, continuation, verification, and semantic admission. Prompts ship with Mind. `bun run debug-prompt list` shows replay scenarios. Run a scenario to print its final prompt, or add `--default` for an isolated replay with Pi’s default model or `--model provider/model` to choose one. Each assistant turn includes the model and usage reported by Pi. Replay uses local fixtures and leaves Mind and other apps untouched.
 
 Mind classifies foreground Chat runs as active, ended, or unknown. Unknown or persistently missing end signals appear in `health.observationGaps`. Other apps can report successful, failed, or unknown operations through `mind.observe`. Mind uses those reports alongside user feedback and runtime state to decide whether to advance an improvement.
 
@@ -25,7 +25,7 @@ Mind classifies foreground Chat runs as active, ended, or unknown. Unknown or pe
 
 `mainModel` and `mainProviderId` select the main model for work and independent semantic verification. Empty values inherit the defaults.
 
-Mind deduplicates events by source ID and batches them. User messages and corrections go directly to the main model. The triage model reviews app operation records and returns summaries, source evidence references, and `investigate/defer/uncertain`. A valid result must come from a successful tool receipt from the current run. If it is unavailable, Mind uses the main model. Deferred batches are reviewed daily and can be reviewed manually. Turning off triage stops filtering. Triage runs for up to three minutes. An unknown stop retains the execution slot. Both models share the background execution budget and queue. Run counts are visible and cost stays unknown without reliable metering. Native Provider permissions remain in effect regardless of tool selection.
+Mind deduplicates events by source ID and batches them. The main model reviews eligible messages and app operations directly. Independent triage scheduling is deferred. Background understanding prioritizes related records and includes up to three unmatched records for short or indirect references. More history is available through scoped context queries. Run counts are visible and cost stays unknown without reliable metering. Native Provider permissions remain in effect regardless of tool selection.
 
 An app with `mind.observe` declared in its approved revision can report its own bounded operation as `{input: JSON.stringify({eventId,operation,outcome:'succeeded'|'failed'|'unknown',detail?,page?})}`. Identity and revision come from the actual caller. Apps report only their own activity and cannot assert user authorization. A stable `eventId` deduplicates reports. Pausing learning rejects new reports. Source events follow the standard retention and forgetting rules. Triage summaries are used for later routing and removed after 30 days or when their source is withdrawn. Apps must integrate explicitly to have their activity observed.
 

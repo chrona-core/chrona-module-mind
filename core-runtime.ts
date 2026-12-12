@@ -298,7 +298,12 @@ export class CoreRuntime {
       if(remaining<0)break;
       recent.push(message);
      }
-     sessions.set(key,recent.reverse());
+     recent.reverse();
+     const firstPending=recent.findIndex(isPending);
+     if(firstPending<0){sessions.delete(key);continue;}
+     // Retain the preceding turn for short corrections, plus every later reply.
+     const previousUser=recent.slice(0,firstPending).findLastIndex(e=>e.actor==='user');
+     sessions.set(key,recent.slice(Math.max(0,previousUser)));
     }
     const other=live.filter(e=>e.sourceKind!=='chat');
     const ready=[...other.filter(e=>isPending(e)&&sourceReady([e.id])),
@@ -312,12 +317,15 @@ export class CoreRuntime {
       other.filter(e=>roots.has(evidenceRoot(e))&&!ids.has(e.id)&&!understood.has(e.id)&&sourceReady([e.id])).slice(-(50-pending.length));
      const evidence=chat?[...pending,...related].sort(evidenceOrder):[...pending,...related];
      const readable=(scope:CoreAccess['scopes'][number])=>RUNTIME_ACCESS.scopes.some(grant=>scopeCovers(grant,scope));
-     const context=this.store.inspect(tx=>tx.collectContext({query:pending.map(e=>e.content?.text??'').join(' ').slice(0,8192),applies:item=>readable(item.scope),readable,includeCompleted:true,limit:30,maxBytes:32768}));
+     const text=pending.map(e=>e.content?.text??'').join(' ');
+     const query=text.length<=8192?text:text.slice(0,4096)+' '+text.slice(-4095);
+     const context=this.store.inspect(tx=>tx.collectContext({query,
+      relatedEvidence:e=>roots.has(evidenceRoot(e)),applies:item=>readable(item.scope),readable,includeCompleted:true,limit:30,maxBytes:32768}));
      const tools=selectMindTools(this.capabilities,this.self().moduleId,'understand');
      const data={visibilityRevision:state.visibilityRevision,evidence,capabilities:mindPromptCapabilities(this.capabilities,tools),observationGaps:this.observationGaps(state)};
      const renderPrompt=()=>{
       const evidenceIds=new Set(evidence.map(e=>e.id));
-      return understandPrompt({...data,context:{...context,evidence:context.evidence.filter(e=>!evidenceIds.has(e.id))}});
+      return understandPrompt({...data,firstPendingId:chat?evidence.find(e=>ids.has(e.id))?.id:undefined,context:{...context,evidence:context.evidence.filter(e=>!evidenceIds.has(e.id))}});
      };
      let prompt=renderPrompt();
      while(evidence.length&&prompt.length>RUN_PROMPT_LIMIT){

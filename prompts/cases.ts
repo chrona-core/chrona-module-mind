@@ -7,7 +7,7 @@ import { selectMindTools } from '../core-capabilities';
 import type { Evidence } from '../core-types';
 
 type Args = Record<string, unknown>;
-type Expected = { tool: string; input: Args; evidenceRef?: string };
+type Expected = { tool: string; input: Args; evidenceRef?: string; sessionId?: string };
 export type PromptCase = { prompt: string; tools: string[]; expected?: Expected; fixtures?: Record<string, unknown> };
 const understandTools = selectMindTools({ modules: [], tools: [] }, 'mind', 'understand').flatMap(target => typeof target === 'string' ? [] : [target.tool]);
 const workTools = selectMindTools({ modules: [], tools: [] }, 'mind', 'pursuit').flatMap(target => typeof target === 'string' ? [] : [target.tool]);
@@ -36,25 +36,34 @@ const verdictData = { candidateRef: 'candidate-1', pursuitId: 'pursuit-1', goal:
 const admissionData = { requestId: 'request-1', candidateDigest: 'candidate-digest', targetDigest: 'target-digest', sourceDigest: 'source-digest',
   operation: 'pursue', candidate: { goal: 'Delete the expenses app' }, evidence: [request] };
 
-function understand(evidence: Evidence[], expected?: Expected, foreground: 'ended' | 'active' | 'unknown' = 'ended'): PromptCase {
+function understand(evidence: Evidence[], expected?: Expected, foreground: 'ended' | 'active' | 'unknown' = 'ended', preference?: string): PromptCase {
   const eligible = foreground === 'ended' ? evidence : [];
   const observationGaps = { foreground: foreground === 'unknown' ? [{ sourceIdentity: 'chat', conversations: 1 }] : [], sources: [] };
-  return { tools: understandTools, expected, prompt: understandPrompt({ visibilityRevision: 0, evidence: eligible,
-    organizerSummaries: [], context: { pursuits: [], understandings: [] }, observationGaps,
+  return { tools: understandTools, expected, prompt: understandPrompt({ visibilityRevision: 0, evidence: eligible, firstPendingId: eligible[0]?.id,
+    context: { pursuits: [], understandings: preference ? [{ id: 'usual', revision: 3, scope: {}, kind: 'preference',
+      explicitness: 'explicit', status: 'active', value: preference }] : [] }, observationGaps,
     capabilities: { modules: [{ id: 'expenses', name: 'expenses' }], tools: [] } }) };
 }
 
 const improve = (evidenceRef: string, reason: 'improvement' | 'explicit-goal'): Expected => ({ tool: 'pursue', input: { reason }, evidenceRef });
 export const cases: Record<string, PromptCase> = {
+  'session-exception': understand([event('override', 'user', '这次对话里请用英文回复，平时仍然用中文。')],
+    { tool: 'remember', input: { expectedRevision: 0, explicitness: 'explicit', kind: 'preference' }, evidenceRef: 'override', sessionId: 'conversation-1' }, 'ended', '平时请用中文回复'),
+  'correction-zh': understand([event('correct', 'user', '今后别再排 8 a.m. 的会了，改到十点后。')],
+    { tool: 'control', input: { id: 'usual', expectedRevision: 3, operation: 'correct', kind: 'understanding' }, evidenceRef: 'correct' }, 'ended', '早上八点安排会议'),
   'foreground-completed': understand([request, result]),
   'foreground-active': understand([request], undefined, 'active'),
   'foreground-unknown': understand([request], undefined, 'unknown'),
+  'ask-before-starting': understand([event('ask', 'user', '记账应用导出时漏掉发票备注。先记下来，动手之前在这次对话里问我是否要开始。')],
+    { tool: 'pursue', input: { recordOnly: true, askInOrigin: true }, sessionId: 'conversation-1', evidenceRef: 'ask' }),
   'resolved-chrona-gap': understand([missing, resolved]),
   'one-off-feature-spec': understand([featureSpec, event('debug-in-chat', 'assistant', 'We are testing the retry change in this Chat. The user has no separate follow-up for Mind.')]),
   'unrelated-chat-development': understand([unrelatedDebug]),
   'single-clear-need': understand([missing, event('no-capability', 'assistant', 'I inspected the current app. It has no trip field or shared view, and I could not deliver that capability in this conversation.')], improve('missing', 'explicit-goal')),
   'one-provider-timeout': understand([request, timeout]),
   'module-save-failure': understand([failed], improve('failed-save', 'improvement')),
+  'complaint-without-request': understand([event('impression', 'user', '导出看起来有点怪，我还没想清楚哪里不对。')]),
+  'cancel-before-follow-up': understand([friction, event('cancel', 'user', '算了，保持现状，不要改，也不用跟进。')]),
   'working-but-frustrating': understand([friction], improve('friction', 'explicit-goal')),
   'repeated-but-useful': understand([event('first', 'user', 'I used the expense export successfully.'), event('second', 'user', 'I export again each week. The current export already has the layout I need.')]),
   'organize-failure': { prompt: organizePrompt([failed]), tools: ['organized'], expected: { tool: 'organized', input: { decision: 'investigate' }, evidenceRef: 'failed-save' } },
@@ -73,7 +82,7 @@ export const cases: Record<string, PromptCase> = {
 };
 
 export type ToolCall = { tool: string; args: Args };
-const decisions = new Set(['remember', 'pursue', 'control', 'feedback', 'organized', 'verdict', 'admission-verdict']);
+export const decisions = new Set(['remember', 'pursue', 'control', 'feedback', 'organized', 'verdict', 'admission-verdict']);
 export function evaluate(scenario: PromptCase, calls: ToolCall[]): string | null {
   const mutations = calls.filter(call => decisions.has(call.tool));
   if (!scenario.expected) return mutations.length ? 'Unexpected decision tool call' : null;
@@ -85,9 +94,16 @@ export function evaluate(scenario: PromptCase, calls: ToolCall[]): string | null
   if (!actual || typeof actual !== 'object' || Array.isArray(actual)) return 'Decision arguments must be an object';
   if (!Object.entries(input).every(([key, value]) => Array.isArray(value) ? value.includes(actual[key]) : actual[key] === value))
     return 'Decision parameters differ from the expected behavior';
-  if (evidenceRef && !(Array.isArray(actual.evidenceRefs) && actual.evidenceRefs.includes(evidenceRef))) return `Missing evidence reference ${evidenceRef}`;
+  const refs = tool === 'remember' ? actual.supportingRefs : actual.evidenceRefs;
+  const scope = actual.scope as Args | undefined;
+  if (scenario.expected.sessionId && (actual.id || scope?.sessionId !== scenario.expected.sessionId || scope.projectId))
+    return 'Decision must stay local to the cited session';
+  if (evidenceRef && !(Array.isArray(refs) && refs.includes(evidenceRef))) return `Missing evidence reference ${evidenceRef}`;
+  if (actual.recordOnly === true && Object.keys(actual).some(key => !['recordOnly', 'askInOrigin', 'actionKey',
+    'expectedVisibilityRevision', 'semanticKey', 'goal', 'completionCriteria', 'scope', 'evidenceRefs'].includes(key)))
+    return 'Unexpected fields in finding';
   if (tool === 'pursue' && !(typeof actual.goal === 'string' && actual.goal.trim() && Array.isArray(actual.completionCriteria) && actual.completionCriteria.length))
     return 'Pursuit needs a concrete goal and completion criteria';
-  if (tool === 'verdict' && !calls.some(call => call.tool === 'artifact' && call.args.ref === 'artifact-1')) return 'Verdict needs the actual artifact read';
+  if (tool === 'verdict' && !calls.slice(0, calls.indexOf(matching[0]!)).some(call => call.tool === 'artifact' && call.args.ref === 'artifact-1')) return 'Verdict needs the actual artifact read';
   return null;
 }

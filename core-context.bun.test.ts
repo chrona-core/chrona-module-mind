@@ -88,6 +88,20 @@ test("[MIND-004] turn hook contributes only relevant, supported references for t
 });
 
 describe("bounded local Mind context recall", () => {
+  test('[MIND-046] background recall keeps linked and topical history ahead of unrelated scoped preferences', () => {
+    const { store, remember, pursue, service } = setup();
+    const linked = remember('Travel preference', { source: 'Rail only' });
+    const target = pursue('Receipt archive', 'Keep invoices');
+    for (let i = 0; i < 16; i++) remember('Other preference ' + i, { scope: { sessionId: 'other-' + i } });
+    const result = store.inspect(tx => tx.collectContext({ query: 'invoices', applies: () => true, readable: () => true,
+      relatedEvidence: e => linked.supportingRefs.includes(e.id), limit: 30, maxBytes: 32768 }));
+    expect(ids(result)).toContain(linked.id);
+    expect(ids(result)).toContain(target.id);
+    expect(result.evidence.map(e => e.id)).toEqual(expect.arrayContaining([...linked.supportingRefs, ...target.evidenceRefs]));
+    expect(ids(result).length).toBeLessThanOrEqual(5);
+    expect(result.truncated).toBe(true);
+    expect(ids(service.context({ scope: {}, limit: 30 }, owner))).toContain(target.id);
+  });
   test("older Chinese dietary preference survives sixteen newer unrelated preferences without a food routing table", () => {
     const { service, remember } = setup();
     const vegetarian = remember("长期遵循素食饮食习惯", { source: "我平时都吃素，点餐时请一直按这个偏好来。" });

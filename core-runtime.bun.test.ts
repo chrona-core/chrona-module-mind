@@ -9,7 +9,7 @@ import { ApplicationObservations, recordObservationContradiction } from './appli
 import { CoreActions, type DocumentArtifact } from './core-actions';
 import { CoreRuntime, RUNTIME_ACCESS } from './core-runtime';
 import type { CoreCall, Target, ToolFact } from './core-execution';
-import type { CoreAccess, ProgressCandidate } from './core-types';
+import type { CoreAccess, IngestBatch, ProgressCandidate } from './core-types';
 import type { VerdictInput } from './core-verification';
 import { assertInterleavedSettlementConverges } from '../Chrona/packages/kernel/src/__testing__/state-machine-invariants';
 
@@ -360,6 +360,34 @@ test('[MIND-046] Chat waits 20 minutes from the latest turn, includes its resolu
     f.gateway.finish(run.runId); await f.runtime.tick(true);
     expect(f.store.read().pursuits).toEqual([]);
     expect(f.gateway.runs()).toHaveLength(1);
+
+    f.advance(1000);
+    ingest([event('details', 'recent-chat', '7', 'Show the export example', f.now),
+      event('sample', 'recent-chat', '8', 'long example: ' + 'abc,'.repeat(1500), f.now, 'assistant'),
+      event('change', 'recent-chat', '9', 'Please change the export column order', f.now),
+      event('answer', 'recent-chat', '10', 'Which columns?', f.now, 'assistant'),
+      event('third-end', 'recent-chat', '11', ended, f.now, 'application')]);
+    f.advance(20 * 60_000);
+    await f.runtime.tick(true);
+    f.gateway.finish(f.gateway.runs()[1]!.runId);
+    await f.runtime.tick(true);
+    f.restart(); f.advance(1000);
+    ingest([event('cancel', 'recent-chat', '12', 'Never mind, leave it unchanged.', f.now),
+      event('ack', 'recent-chat', '13', 'Cancelled.', f.now, 'assistant'),
+      event('last-end', 'recent-chat', '14', ended, f.now, 'application')]);
+    f.advance(20 * 60_000);
+    await f.runtime.tick(true);
+    const last = f.gateway.runs()[2]!;
+    const prompt = String(last.args.prompt);
+    expect(prompt.length).toBeLessThan(13_000);
+    const { evidence: turns, firstPendingId, capabilities } = JSON.parse(prompt.split('Context/data:\n')[1]!);
+    expect(firstPendingId).toBe(turns[2].id);
+    expect(capabilities.discovery).not.toContain('mind.applications');
+    expect(turns.map((item: { eventId: string }) => item.eventId)).toEqual(['change', 'answer', 'cancel', 'ack']);
+    expect(prompt).not.toContain('long example:');
+    expect(prompt).not.toContain('QQ request-status');
+    f.gateway.finish(last.runId); await f.runtime.tick(true); f.restart(); await f.runtime.tick(true);
+    expect(f.gateway.runs()).toHaveLength(3);
   } finally { f.cleanup(); }
 });
 

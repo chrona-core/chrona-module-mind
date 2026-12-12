@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '../../chrona-module-web/node_modules/@tanstack/react-query';
 import { ModuleHostProvider, type ModuleHost } from '../../chrona-module-web/src/module-host';
+import { OverlayContainer } from '../../chrona-module-web/src/overlay-container';
 import { ConfirmationProvider } from '../../chrona-module-web/src/overlays';
 import { navigate, useRouter } from '../../chrona-module-web/src/router';
 import { MindLocale } from '../workspace-locale';
@@ -24,9 +25,9 @@ export default function mount(element: HTMLElement, context: FixtureContext) {
             call: async <T,>(tool: string, args = {}) => await next.call(tool, args) as T,
             navigate, contentUrl: () => { throw Error('Mind does not register a content tool'); },
         };
-        root.render(<QueryClientProvider client={client}><ConfirmationProvider><ModuleHostProvider value={host}>
+        root.render(<QueryClientProvider client={client}><OverlayContainer.Provider value={element}><ConfirmationProvider><ModuleHostProvider value={host}>
             <FixturePage context={{ ...next, navigate }}/>
-        </ModuleHostProvider></ConfirmationProvider></QueryClientProvider>);
+        </ModuleHostProvider></ConfirmationProvider></OverlayContainer.Provider></QueryClientProvider>);
     };
     update(context);
     return { update, destroy() { root.unmount(); client.clear(); } };
