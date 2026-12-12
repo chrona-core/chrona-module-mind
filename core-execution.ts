@@ -100,7 +100,7 @@ export class CoreExecutionJournal {
    if(input.tools.some(t=>typeof t==='string' && (/^(approvals\.(resolve|request)|secrets\.|settings\.|agent\.(run|native)|modules\.(install|remove|rollback|promote))/.test(t)))) throw Error('Autonomous tool selection includes unrestricted administration');
    const id=randomUUID(),selection=input.selection??this.modelSelection?.();
    return this.save({id,purpose:input.purpose,subject:input.subject,basis:input.basis,contextRefs:input.contextRefs,...(input.evidenceRefs?{evidenceRefs:[...input.evidenceRefs]}:{}),...(input.resultMode?{resultMode:input.resultMode}:{}),...(input.capabilityBaselines?{capabilityBaselines:input.capabilityBaselines}:{}),revision:input.revision,visibilityRevision:input.visibilityRevision,principal:input.principal,key:`mind:${id}:run`,
-    args:{prompt:input.prompt,content:[],lane:'background',tools:input.tools,kind:'conversation',...(selection?.providerId?{providerId:selection.providerId}:{}),...(selection?.model?{providerOptions:{model:selection.model}}:{})},tools:structuredClone(input.tools),createdAt:now,activityStartedAt:null,contextId:null,runId:null,cursor:null,status:'prepared',ended:false,active:false,stopRequested:false,stopConfirmed:false,stopKey:`mind:${id}:stop`,error:null,interactions:[],facts:[],summary:'',settled:false});
+    args:{prompt:input.prompt,lane:'background',tools:input.tools,kind:'conversation',...(selection?.providerId?{providerId:selection.providerId}:{}),...(selection?.model?{providerOptions:{model:selection.model}}:{})},tools:structuredClone(input.tools),createdAt:now,activityStartedAt:null,contextId:null,runId:null,cursor:null,status:'prepared',ended:false,active:false,stopRequested:false,stopConfirmed:false,stopKey:`mind:${id}:stop`,error:null,interactions:[],facts:[],summary:'',settled:false});
   }).immediate();
  }
  scrubInvalid(keep:(e:Execution)=>boolean){let deferred=0;for(const e of this.all()){
@@ -185,7 +185,9 @@ export class CoreExecutor {
     e.principal ??= identity;
     e.status='unknown';this.journal.save(e); // durable before external call
     let receipt:unknown;
-    try {receipt=await this.call('agent.run',e.args,{key:e.key});}
+    const {content,...request}=e.args;
+    const legacyEmptyContent=Array.isArray(content)&&content.length===0;
+    try {receipt=await this.call('agent.run',legacyEmptyContent?request:e.args,{key:e.key});}
     catch(error){
      if(e.automaticProvider&&record(error)&&error.code==='conflict'&&error.message==='Agent request identity changed'){
       const recovered=await this.recoverDispatch(e);

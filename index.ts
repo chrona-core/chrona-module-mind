@@ -1,7 +1,8 @@
-import {chrona,on,onDisconnect,ModelError,type Caller} from 'chrona';
+import {chrona,on,onDisconnect,ModelError,type Caller,type CallTarget} from 'chrona';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {z} from 'zod';
+import meta from './meta.json';
 import {CoreMindStore,coreDigest} from './core-store';
 import {CoreMindService} from './core-service';
 import {CoreRuntime,RUNTIME_ACCESS,deliveryRuntimeHooks} from './core-runtime';
@@ -26,7 +27,7 @@ const applicationAdapter=()=>application??=new CoreApplication(chrona.paths.data
   request:(key,request)=>chrona.call('approvals.request',request,{mode:'async',key,reply:false}),
   async withdraw(approval,reason){await chrona.call('approvals.withdraw',{approval,reason});},
   async status(target,key){
-   try{const state=await chrona.callStatus({target,key});return {...state,output:unwrapCall(state.output)};}
+   try{const state=await chrona.callStatus({target:target as CallTarget,key});return {...state,output:unwrapCall(state.output)};}
    catch(error){if(error instanceof ModelError&&error.code==='not_found')return undefined;throw error;}
   },
  });
@@ -147,8 +148,8 @@ async function register(){
  try{
   if(!pagesReady&&chrona.dependencies['web']){
    const javascript=readFileSync(join(chrona.paths.module,'dist/workspace.js'),'utf8'),css=readFileSync(join(chrona.paths.module,'dist/workspace.css'),'utf8');
-   await chrona.call({moduleId:chrona.dependencies.web,tool:'page-set'},{id:'main',title:'Mind',description:'跟踪跟进事项、核对改进结果并管理偏好与记忆。',
-    localizations:{en:{description:'Track follow-ups, review improvements, and manage preferences and memories.'}},icon:'brain',layout:'document',javascript,css,props:{view:'overview',moduleId:self().moduleId},tools:TOOLS});
+   await chrona.call({moduleId:chrona.dependencies.web,tool:'page-set'},{id:'main',title:meta.title,description:meta.descriptionEn,...('icon' in meta?{icon:meta.icon}:{}),
+    localizations:{'zh-CN':{title:meta.titleZh,description:meta.description}},layout:'document',javascript,css,props:{view:'overview',moduleId:self().moduleId},tools:TOOLS});
    pagesReady=true;
   }
  }catch(error){log('page_registration_failed',error);}finally{maintaining=false;}
@@ -213,9 +214,9 @@ on('tool',async event=>{
     const key=String(a.key), session=String(a.session), chat=chrona.dependencies.chat;
     const reply=a.reply===true;
     const route=service.followUpRoute(key,session,reply), source=route?.sourceModuleId;
-    if(event.caller.moduleId!==source&&(reply||event.caller.moduleId!==chrona.dependencies.notify))return {result:{allowed:false}};
+    if(!route||event.caller.moduleId!==source&&(reply||event.caller.moduleId!==chrona.dependencies.notify))return {result:{allowed:false}};
     const origin=chat&&source?await rawCall({moduleId:chat,tool:'channel-origin'},{id:session}):null;
-    return {result:{allowed:!!origin&&typeof origin==='object'&&'moduleId' in origin&&origin.moduleId===source&&'admission' in origin&&origin.admission===route?.sourceAdmission&&service.followUpRoute(key,session,reply)?.sourceAdmission===route.sourceAdmission}};
+    return {result:{allowed:!!origin&&typeof origin==='object'&&'moduleId' in origin&&origin.moduleId===source&&'admission' in origin&&origin.admission===route.sourceAdmission&&service.followUpRoute(key,session,reply)?.sourceAdmission===route.sourceAdmission}};
    }
    case 'overview':{
     const overview=service.overview({limit:typeof a.limit==='number'?a.limit:50,...(typeof a.after==='string'&&a.after!==''?{after:a.after}:{})},who);

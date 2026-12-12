@@ -84,7 +84,8 @@ test('independent local-document result uses actual VerifiedProgress and never a
   const f = fixture(); try {
     await f.verification.reconcile(now); expect(f.state.runCalls).toHaveLength(0);
     await f.start(); const args = f.state.runCalls[0].args;
-    expect(args).toMatchObject({ lane: 'background', content: [], kind: 'conversation' });
+    expect(args).toMatchObject({ lane: 'background', kind: 'conversation' });
+    expect(args).not.toHaveProperty('content');
     expect(args.contextId).toBeUndefined(); expect(args.model).toBeUndefined(); expect(args.profile).toBeUndefined();
     expect(args.tools).toEqual([{ moduleId: identity.moduleId, tool: 'verdict', direct: true }]);
     const {fullArtifacts,artifactReadCalls}=JSON.parse(String(args.prompt).split('\nData:\n')[1]!);

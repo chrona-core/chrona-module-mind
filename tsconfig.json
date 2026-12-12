@@ -1,22 +1,50 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
-    "lib": [
-      "ES2022",
-      "DOM",
-      "DOM.Iterable"
-    ],
-    "module": "ESNext",
+    "target": "ESNext",
+    "module": "Preserve",
     "moduleResolution": "Bundler",
     "jsx": "react-jsx",
     "strict": true,
+    "noEmit": true,
     "skipLibCheck": true,
-    "allowSyntheticDefaultImports": true,
     "types": [
-      "node", "bun"
-    ]
+      "bun"
+    ],
+    "paths": {
+      "chrona": [
+        "./.chrona/chrona/sdk.d.ts"
+      ],
+      "chrona/*": [
+        "./.chrona/chrona/*.d.ts"
+      ],
+      "@chrona/web-ui": [
+        "./.chrona/web-ui/web-ui.d.ts"
+      ],
+      "@chrona/web-ui/build-page": [
+        "./.chrona/web-ui/build-page.d.ts",
+        "./.chrona/web-ui/build-page.js"
+      ]
+    },
+    "allowJs": false
   },
   "include": [
-    "browser-entry.tsx"
+    "*.ts",
+    "*.tsx",
+    "prompts",
+    "ui-views"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/*.browser-test.ts",
+    "**/*.fixture.ts",
+    "**/*.fixture.tsx",
+    "test.ts",
+    "test-*.ts",
+    "*-test.ts",
+    "*-harness.ts",
+    "playwright.config.ts",
+    "registration-test-build.ts",
+    "dev-workbench.ts"
   ]
 }

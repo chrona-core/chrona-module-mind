@@ -57,6 +57,4 @@
   }
   .mind-memory-list .ui-item-subtitle { white-space: normal; overflow-wrap: anywhere; }
   .mind-presets { grid-template-columns: minmax(0, 1fr); }
-  .mind-workspace .renderer-workspace.sidebar-closed { grid-template-rows: 0 minmax(0, 1fr); }
-  .mind-workspace .workspace-toolbar { display: none; }
 }

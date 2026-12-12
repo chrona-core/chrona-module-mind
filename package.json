@@ -8,7 +8,8 @@
     "test": "bun run test:core && bun run test:ui",
     "test:core": "bun test --timeout 20000 ./core-*.bun.test.ts",
     "test:ui": "bun test --timeout 20000 ./workspace-*.bun.test.ts*",
-    "test:sources": "bun test --timeout 20000 ./core-sources*.bun.test.ts"
+    "test:sources": "bun test --timeout 20000 ./core-sources*.bun.test.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "zod": "4.3.6"

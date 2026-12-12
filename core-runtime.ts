@@ -411,7 +411,7 @@ export class CoreRuntime {
   }
   for(const module of this.capabilities?.modules??[]){
    const version=module.activeHash??module.hash;
-   if(typeof version!=='string'||module.enabled===false||module.status&&module.status!=='active')continue;
+   if(typeof module.id!=='string'||typeof version!=='string'||module.enabled===false||module.status&&module.status!=='active')continue;
    const grants=this.hooks.reviewedReads?.(module.id,version)??[];
    for(const tool of new Set(grants.map(a=>a.tool))){
     const route={moduleId:module.id,tool};
@@ -487,7 +487,7 @@ export class CoreRuntime {
     const receipt=p.artifactRefs.includes(ref)?this.actions.tokenVerificationReceipt(ref,p.id,RUNTIME_ACCESS):undefined;
     if(receipt){
      const active=this.capabilities.modules.find(m=>m.id===receipt.moduleId&&m.status==='active'&&m.enabled!==false);
-     if(!active?.activeHash)continue;
+     if(typeof active?.activeHash!=='string'||!active.activeHash)continue;
      next={...entry,fields:p.watchFields??TOKEN_COLLECTION_FIELDS,
       ...(active.activeHash!==receipt.activeHash?{newHash:active.activeHash}:{})};
     }else if(p.nextCheckAt)next={...entry,fields:p.watchFields??[]};

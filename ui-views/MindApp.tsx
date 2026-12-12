@@ -656,7 +656,7 @@ ${text(p.nextStep)}`.toLocaleLowerCase();
     </PageShell>;
     const sidebarItems = filteredPursuits.length ? filteredPursuits : pursuits.filter(p => p.status !== 'ended');
     return <div className="mind-workspace" ref={setDialogContainer}>
-        {selected?.kind === 'pursuit' ? <SplitWorkspace sidebarLabel={t('跟进事项')} mainLabel={t('事项详情')} mobileSidebarOpen={false}
+        {selected?.kind === 'pursuit' ? <SplitWorkspace toolbar="desktop" sidebarLabel={t('跟进事项')} mainLabel={t('事项详情')} mobileSidebarOpen={false}
             breadcrumb={`${t('跟进事项')} / ${titleFor(t, text(currentItem?.goal, text(selected.title)))}`}
             sidebar={<ScrollArea label={t('跟进事项')}>
                 {sidebarItems.map(item => {
@@ -668,7 +668,7 @@ ${text(p.nextStep)}`.toLocaleLowerCase();
                 })}
             </ScrollArea>}>{body}</SplitWorkspace> : body}
         <Sheet open={reportOpen && !selected || rememberOpen && !selected} title={t(reportOpen ? '报告问题' : '添加偏好')}
-            closeLabel={uncertain ? undefined : t('取消')} container={dialogContainer} onClose={() => {
+            closeLabel={uncertain ? undefined : t('取消')} onClose={() => {
                 if (busy || uncertain) return;
                 setReportOpen(false); setRememberOpen(false); itemRoute(undefined, true);
             }}>
@@ -678,7 +678,7 @@ ${text(p.nextStep)}`.toLocaleLowerCase();
             </div>
         </Sheet>
     <AlertDialog open={endConfirmation} title={t('结束这件事？')} message={t('Mind 将停止继续推进这件事。正在执行的动作仍须核对停止。')}
-        onClose={() => setEndConfirmation(false)} initialFocus={endCancel} container={dialogContainer}>
+        onClose={() => setEndConfirmation(false)} initialFocus={endCancel}>
         <div className="mind-actions">
             <Button ref={endCancel} onClick={() => setEndConfirmation(false)}>{t('取消')}</Button>
             <Button variant="danger" disabled={!canChangeItem} onClick={() => { setEndConfirmation(false); control('end'); }}>{t('确认结束')}</Button>
@@ -686,7 +686,7 @@ ${text(p.nextStep)}`.toLocaleLowerCase();
     </AlertDialog>
     <AlertDialog open={!!forget} title={t('忘记这部分内容？')}
         message={t('将清理 Mind 内的相关内容、派生理解与未来行动。其他独立依据仍支持的理解可能保留。')}
-        onClose={() => { if (!writeLock.current) setForget(null); }} initialFocus={forgetCancel} container={dialogContainer}>
+        onClose={() => { if (!writeLock.current) setForget(null); }} initialFocus={forgetCancel}>
         {forget && <>
             <p>{text(forget.value, text(forget.goal, text(forget.title)))}</p>
             <p>{t('不会自动删除原始 Chat 对话、Provider 历史或已发送的外部消息。正在执行的动作仍须核对停止。')}</p>

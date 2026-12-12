@@ -13,7 +13,7 @@ const understandTools = selectMindTools({ modules: [], tools: [] }, 'mind', 'und
 const workTools = selectMindTools({ modules: [], tools: [] }, 'mind', 'pursuit').flatMap(target => typeof target === 'string' ? [] : [target.tool]);
 const at = '2026-01-01T12:00:00.000Z';
 
-function event(id: string, actor: Evidence['actor'], text: string, sourceKind = 'chat') {
+function event(id: string, actor: Evidence['actor'], text: string, sourceKind: NonNullable<Evidence['sourceKind']> = 'chat') {
   return { id, actor, content: { text, truncated: false }, sourceKind, sourceIdentity: sourceKind === 'chat' ? 'chat' : 'application:expenses',
     revision: 1, createdAt: at, updatedAt: at, eventId: id, cursor: '1', epoch: 'fixture', scope: {}, scopeRevision: 0,
     object: { kind: actor === 'application' ? 'operation' : 'message', id, revision: 1 },

@@ -19,14 +19,14 @@ test('main, admission and verification journals share one file and release their
   }
  }finally{verification.close();admission.close();f.cleanup();}
 });
-test('lost reply and restart reconcile exact original run once, only complete real selected tool results settle',async()=>{
+test('[SDK-071] lost reply and restart reconcile the original Run with a legacy request',async()=>{
  const f=fixture();let runCalls=0;const keys:string[]=[];let settled:Execution|undefined;
- const call:CoreCall=async(target,args,options)=>{if(target==='agent.run'){runCalls++;keys.push(options!.key!);if(runCalls===1)throw Error('reply lost');return {runId:'r',contextId:'c',active:true,status:'running'};}
+ const call:CoreCall=async(target,args,options)=>{if(target==='agent.run'){expect(args).not.toHaveProperty('content');runCalls++;keys.push(options!.key!);if(runCalls===1)throw Error('reply lost');return {runId:'r',contextId:'c',active:true,status:'running'};}
  if(target==='agent.read')return {run:{runId:'r',contextId:'c',active:false,status:'finished'},ended:true,nextCursor:null,interactions:[],items:[
  {kind:'tool-result',payload:{type:'tool-result',value:{runId:'other',callId:'forged',target:input.tools[0],moduleId:'mind-id',hash:'h',status:'succeeded',outputState:'complete',output:{receipt:'wrong'}}}},
  {at:now,kind:'tool-result',payload:{type:'tool-result',value:{runId:'r',callId:'yes',target:input.tools[0],moduleId:'mind-id',hash:'h',status:'succeeded',outputState:'complete',output:{receipt:'actual'}}}},
  ]};throw Error('Unexpected '+target);};
- try{f.journal.prepare(input,now);await new CoreExecutor(f.journal,call,{current:()=>true,settle:async e=>{settled=e;}}).reconcile(now);expect(f.journal.outstanding()?.status).toBe('unknown');
+ try{const entry=f.journal.prepare(input,now);f.journal.save({...entry,args:{...entry.args,content:[]}});await new CoreExecutor(f.journal,call,{current:()=>true,settle:async e=>{settled=e;}}).reconcile(now);expect(f.journal.outstanding()?.status).toBe('unknown');
  await new CoreExecutor(f.journal,call,{current:()=>true,settle:async e=>{settled=structuredClone(e);}}).reconcile(now);expect(keys[0]).toBe(keys[1]);expect(settled?.facts.map(f=>f.callId)).toEqual(['yes']);expect(settled?.facts[0]?.at).toBe(now);expect(f.journal.outstanding()).toBeUndefined();}finally{f.cleanup();}
 });
 test('unsupported direct exposure falls back only after the original command is confirmed unadmitted',async()=>{

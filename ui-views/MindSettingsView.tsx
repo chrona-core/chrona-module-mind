@@ -101,7 +101,7 @@ export function MindSettingsView({ context, standaloneSettings, loading, busy, u
                                 {settingField('mainModel', '主模型（留空使用默认）', 'text')}
                                 <details><summary>{t('指定执行提供方')}</summary>{settingField('mainProviderId', '主 Provider ID（可选）', 'text')}</details>
                             </SettingRow>
-                            <SettingRow label={t('后台预算')} description={t('费用与 token：{0}', text(overview?.budget?.summary, t('未知')))} />
+                            <SettingRow label={t('后台预算')} description={t('费用与 token：{0}', text(overview?.budget?.summary, t('未知')))} children={null} />
                         </FieldGroup.Root>
                     </SectionPanel>
                 </details>

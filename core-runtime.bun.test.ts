@@ -46,10 +46,11 @@ class AgentGateway {
     if (target === 'modules.tools') return { items: [], nextCursor: null };
     if (target === 'agent.run') {
       expect(options?.key).toBeTruthy();
+      expect(args).not.toHaveProperty('content');
       const prior = this.db.query('SELECT json FROM runs WHERE key=?').get(options!.key!) as { json: string } | null;
       if (prior) { const run = JSON.parse(prior.json) as Run; expect(run.args).toEqual(args); return run; }
       expect(this.runs().filter(r => r.active)).toHaveLength(0);
-      expect(args).toMatchObject({ lane: 'background', content: [], kind: 'conversation' });
+      expect(args).toMatchObject({ lane: 'background', kind: 'conversation' });
       for (const field of ['contextId', 'model', 'profile', 'cwd']) expect(args[field]).toBeUndefined();
       const n = this.runs().length + 1;
       const run: Run = { runId: `run-${n}`, contextId: `context-${n}`, status: 'running', active: true, ended: false, args: structuredClone(args), items: [] };

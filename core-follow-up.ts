@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { RUNTIME_ACCESS } from './core-runtime';
 import { CoreError, type Pursuit } from './core-types';
 import type { CoreCall } from './core-execution';
-import type { CoreService } from './core-service';
+import type { CoreMindService } from './core-service';
 import type { CoreMindStore } from './core-store';
 
 const instant = z.iso.datetime({ offset: true });
@@ -12,7 +12,7 @@ const status = z.object({
 });
 const origin = z.object({ moduleId: z.string().min(1), admission: z.string().min(1) });
 
-export async function syncFollowUps(store: CoreMindStore, service: CoreService, call: CoreCall, dependencies: { chat?: string; notify?: string }, now = new Date()) {
+export async function syncFollowUps(store: CoreMindStore, service: CoreMindService, call: CoreCall, dependencies: { chat?: string; notify?: string }, now = new Date()) {
   const state = store.inspect(tx => ({ ...tx.meta(), settings: tx.settings(), pursuits: tx.list('pursuit') }));
   if (!state.settings.enabled || state.settings.restoreBlocked) return;
   const pending = state.pursuits.filter(pursuit => pursuit.followUp && pursuit.followUp.phase !== 'closed');
@@ -28,7 +28,7 @@ export async function syncFollowUps(store: CoreMindStore, service: CoreService, 
     }
   }
   async function advance(pursuit: Pursuit) {
-    const update = (event: Parameters<CoreService['followUp']>[2]) => service.followUp(pursuit.id, pursuit.revision, event, RUNTIME_ACCESS);
+    const update = (event: Parameters<CoreMindService['followUp']>[2]) => service.followUp(pursuit.id, pursuit.revision, event, RUNTIME_ACCESS);
     const follow = pursuit.followUp!;
     if (!state.settings.followUpEnabled && follow.phase !== 'waiting' && follow.phase !== 'sending') {
       update({ kind: 'unavailable', reason: '跟进询问已关闭，可在 Mind 决定是否跟进' });

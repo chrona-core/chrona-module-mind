@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "title": "Mind",
+  "titleZh": "Mind",
+  "description": "跟踪目标、偏好和后续工作。",
+  "descriptionEn": "Track goals, preferences, and follow-up work.",
+  "category": "Productivity",
+  "categoryZh": "效率工具",
+  "icon": "brain"
+}

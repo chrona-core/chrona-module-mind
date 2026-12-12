@@ -1,6 +1,9 @@
 {
   "schema": 1,
   "source": [
+    "DEVELOPMENT.md",
+    "LICENSE",
+    "README.md",
     "application-observations.ts",
     "browser-entry.tsx",
     "build.ts",
@@ -65,9 +68,8 @@
     "core-verification.bun.test.ts",
     "core-verification.ts",
     "debug-prompt.ts",
-    "DEVELOPMENT.md",
     "index.ts",
-    "LICENSE",
+    "meta.json",
     "migrate-storage.ts",
     "mind.css",
     "module.json",
@@ -81,7 +83,6 @@
     "prompts/understand.ts",
     "prompts/verify.ts",
     "prompts/work.ts",
-    "README.md",
     "test-support/load-workspace-host.ts",
     "test-support/storage.ts",
     "test-support/workspace-host.tsx",
@@ -105,11 +106,11 @@
   "artifacts": [
     {
       "path": "dist/workspace.css",
-      "sha256": "70319b7ab6aaceecb757639676b83c92a231481de086ccd3afbeafe1c0449c3a"
+      "sha256": "43cdbd6c4f6d49f73b64f48e1dc788c3cee8cc623c5d8ae41dab0b265408b804"
     },
     {
       "path": "dist/workspace.js",
-      "sha256": "e9867de611694213d944076a1ee9ec059eab5246a97cdd4cba8b899ee78c31fe"
+      "sha256": "a514d8c8f7292fb6052ebf581d105ac96da3030e49537d0701d2114ebaef026d"
     }
   ],
   "build": {

@@ -302,7 +302,9 @@ export class CoreAdmission {
       const execution = this.outstanding();
       if (!execution || execution.runId !== binding.runId) throw new CoreError('FORBIDDEN', 'Admission verifier run mismatch');
       const request = this.get(execution.subject);
-      input = { requestId: request.id, candidateDigest: request.candidateDigest, targetDigest: request.targetDigest, sourceDigest: request.sourceDigest, ...input };
+      const verdict = input as Pick<AdmissionVerdictInput, 'decision' | 'reason'>;
+      input = { requestId: request.id, candidateDigest: request.candidateDigest,
+        targetDigest: request.targetDigest, sourceDigest: request.sourceDigest, ...verdict };
     }
     if (typeof input.requestId !== 'string' || typeof input.candidateDigest !== 'string' ||
       typeof input.targetDigest !== 'string' || typeof input.sourceDigest !== 'string')
