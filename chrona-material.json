@@ -106,7 +106,7 @@
   "artifacts": [
     {
       "path": "dist/workspace.css",
-      "sha256": "43cdbd6c4f6d49f73b64f48e1dc788c3cee8cc623c5d8ae41dab0b265408b804"
+      "sha256": "a06dce5935975e9eb6d1c9fe8efe0babaa7886ad144d3ae179c9bf781bc231cb"
     },
     {
       "path": "dist/workspace.js",

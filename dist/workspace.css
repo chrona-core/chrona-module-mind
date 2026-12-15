@@ -7,7 +7,16 @@
 .mind-actions, .mind-related { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .mind-workspace .workspace-panes, .mind-workspace details { min-width: 0; }
 .mind-workspace .workspace-main > .chrona-page-shell > .mind-content { padding: 14px clamp(12px, 2.5vw, 24px) 24px; }
-.mind-panel-toolbar { padding: 10px 14px; border-block-end: 1px solid var(--border-subtle); background: var(--bg-header); }
+.mind-overview .chrona-page-section[data-tone="warning"] { border-inline-start: 3px solid var(--state-warning-fg); }
+.mind-overview .ui-item-list { gap: 0; }
+.mind-overview .ui-item-meta { font-variant-numeric: tabular-nums; }
+.mind-workspace .chrona-page-section-title { flex-wrap: wrap; }
+@container chrona-page (max-width: 36rem) {
+  .mind-item-list .ui-item-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .mind-item-list .ui-item-title-line { flex-wrap: wrap; gap: 4px 8px; }
+  .mind-item-list .ui-item-title { white-space: normal; }
+}
+.mind-panel-toolbar { padding: 8px 14px; border-block-end: 1px solid var(--border-subtle); background: var(--bg-header); }
 .mind-panel-note, .mind-panel-empty { padding: 12px 14px; margin: 0; }
 .mind-scope-filter { margin-block: 8px 0; }
 .mind-card, .mind-delivery-review, .mind-application-review { min-width: 0; padding: 12px 14px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-surface); }
