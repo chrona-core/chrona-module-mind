@@ -3,7 +3,8 @@
   "description": "Chrona 核心主动智能：从真实使用证据理解用户、推进持续目标、调查能力缺口并核对实际成果；支持纠正、暂停和遗忘。",
   "entry": "index.ts",
   "keepAlive": true,
-  "activated": true,
+  "register": true,
+  "registrationKeys": { "web.page-set": ["main"] },
   "effects": [],
   "uses": ["*", "web.page-set"],
   "data": {

@@ -72,7 +72,6 @@ afterEach(async () => { await current?.close(); current = undefined; });
 test("isolated QQ sender and Mind read the approved inventory with Author offline", async () => {
   const f = current = await fixture();
   await f.activate(f.pilot.qq);
-  await f.activate(f.mind);
   const qq = f.pilot.qq;
   const owner = (tool: string) => callSync(f.runtime.ports, { ...kernelOrigin(f.workspaceId), caller: { kind: "owner", via: null } },
     { moduleId: f.mind.id, tool }, {});
@@ -121,7 +120,6 @@ test("isolated QQ sender and Mind read the approved inventory with Author offlin
   await f.activate(replacement);
   await expect(qqCall({ ...report, eventId: `s${"b".repeat(64)}`, count: 2 })).rejects.toBeDefined();
   await supervisor.settleModule(f.mind.id);
-  await f.activate(f.mind);
   const { lastAt, ...firstOnly } = { ...report, eventId: `f${"a".repeat(64)}` };
   const until = Date.now() + 8_000;
   do {

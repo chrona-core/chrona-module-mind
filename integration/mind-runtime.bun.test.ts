@@ -60,9 +60,19 @@ async function fixture() {
     const request = (target: string, args: Args = {}, key: string | null = "mind-offline-acceptance", page?: PageRef) => app.request("/api/web/call", {
       method: "POST", headers: { "content-type": "application/json", ...(key === null ? {} : { authorization: `Bearer ${key}` }) }, body: JSON.stringify({ target, args, ...(page ? { page } : {}) }),
     });
-    async function activate(module: typeof mind) {
-      const now = new Date().toISOString();
-      return supervisor.deliver(module.id, module.activeHash!, { trigger: { kind: "activated", id: "activated", firedAt: now }, now, params: {} });
+    async function register(manual = false) {
+      const headers = { authorization: "Bearer mind-offline-acceptance", "content-type": "application/json" };
+      const path = "/api/web/modules/" + mind.id;
+      if (manual) {
+        const response = await app.request(path + "/register", { method: "POST", headers, body: JSON.stringify({ hash: mind.activeHash }) });
+        expect(await response.json()).toMatchObject({ requested: true });
+      } else await supervisor.reconcile();
+      const deadline = Date.now() + 5_000;
+      while (!supervisor.idle() && Date.now() < deadline) await Bun.sleep(25);
+      const response = await app.request(path + "/diagnostics", { headers });
+      expect(await response.json()).toMatchObject([{ activeHash: mind.activeHash, registration: {
+        state: "ready", keys: { "web.page-set": ["main"] },
+      } }]);
     }
     async function page(id: string): Promise<PageRef> {
       let response: Response;
@@ -78,16 +88,15 @@ async function fixture() {
       expect(value.revision).toBeString();
       return { module: value.module, id: value.id, revision: value.revision };
     }
-    return { db, mind, request, activate, page, close };
+    return { db, request, register, page, close };
   } catch (error) { await close(); throw error; }
 }
 let current: Awaited<ReturnType<typeof fixture>> | undefined;
 afterEach(async () => { await current?.close(); current = undefined; });
 
-test("Mind activation registers its work page with settings and current contract pins", async () => {
+test("[MIND-001] [WEB-075] Mind registration preserves its work page with settings and current contract pins", async () => {
   const f = current = await fixture();
-  const activation = await f.activate(f.mind);
-  expect(activation.error).toBeUndefined();
+  await f.register();
   const main = await f.page("main");
   const read = await f.request("mind.overview", {}, "mind-offline-acceptance", main);
   expect(read.status, await read.clone().text()).toBe(200);
@@ -96,13 +105,13 @@ test("Mind activation registers its work page with settings and current contract
   const initial = await f.request("mind.settings", {}, "mind-offline-acceptance", main);
   expect(initial.status, await initial.clone().text()).toBe(200);
   const state = JSON.parse((await initial.json()).json);
-  const save = await f.request("mind.settings", { patch: JSON.stringify({ notifyEnabled: true }), revision: state.revision }, "mind-offline-acceptance", main);
+  const save = await f.request("mind.settings", { patch: { notifyEnabled: true }, revision: state.revision }, "mind-offline-acceptance", main);
   expect(save.status, await save.clone().text()).toBe(200);
-  await f.activate(f.mind);
-  const stale = await f.request("mind.settings", {}, "mind-offline-acceptance", main);
-  expect(stale.status, await stale.text()).toBe(409);
+  await f.register(true);
+  const original = await f.request("mind.settings", {}, "mind-offline-acceptance", main);
+  expect(original.status, await original.text()).toBe(200);
   const refreshed = await f.page("main");
-  expect(refreshed.revision).not.toBe(main.revision);
+  expect(refreshed.revision).toBe(main.revision);
   const currentSettings = await f.request("mind.settings", {}, "mind-offline-acceptance", refreshed);
   expect(currentSettings.status, await currentSettings.clone().text()).toBe(200);
   expect(JSON.parse((await currentSettings.json()).json)).toMatchObject({ notifyEnabled: true });

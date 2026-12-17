@@ -400,7 +400,7 @@ test.each(['new', 'update'] as const)('[MIND-047] [MIND-048] entry point prepare
  const handlers=new Map<string,(event:any)=>Promise<any>>();let disconnect:(()=>void)|undefined;
  class FakeModelError extends Error{constructor(readonly code:string,message:string){super(message);}}
  const manifest=JSON.parse(readFileSync(join(import.meta.dir,'module.json'),'utf8')) as {tools:unknown[]};
- const pageTools=new Map<string,PageTool>(manifest.tools.map(value=>moduleToolSchema.parse(value)).filter(tool=>tool.visibility.includes('owner')).map(tool=>[tool.name,{moduleId:identity.moduleId,inputSchema:tool.parameters}]));
+ const pageTools=new Map<string,PageTool>(manifest.tools.map(value=>moduleToolSchema.parse(value)).filter(tool=>tool.visibility.includes('owner')).map(tool=>[tool.name,{moduleId:identity.moduleId,inputSchema:tool.parameters,visibility:tool.visibility}]));
  const pages=createPages({dataDir:join(directory,'web'),modules:async()=>[{id:identity.moduleId,name:'mind',status:'active',activeHash:identity.hash}],tools:async()=>pageTools});
  const readTarget={moduleId:'expense-fixture-id',tool:'read-export'};
  const observationApps=new Map([['qq-id','qq'],['catalog-id','catalog']]);
@@ -433,11 +433,10 @@ test.each(['new', 'update'] as const)('[MIND-047] [MIND-048] entry point prepare
  };
  try{
   await import(`./index.ts?delivery-integration=${Date.now()}`);
-  for(let attempt=0;attempt<100&&!failedPageRegistration;attempt++)await Bun.sleep(10);
+  await expect(handlers.get('register')!({})).rejects.toThrow('Injected Web registration failure');
   expect(failedPageRegistration).toBe(true);
   expect(handlers.has('timer')).toBe(false);
-  await handlers.get('activated')!({});
-  for(let attempt=0;attempt<100&&!(await pages.get('mind','main'));attempt++)await Bun.sleep(10);
+  await handlers.get('register')!({});
   const registeredPage=await pages.get('mind','main');expect(registeredPage).not.toBeNull();
   const extension=registeredPage!;expect(extension.tools).toContain('applications');expect(extension.tools).toContain('delivery');expect(extension.tools).not.toContain('admission-verdict');
   await tool('pursue',{actionKey:'entry-goal',expectedRevision:0,expectedVisibilityRevision:0,semanticKey:'entry-goal',nextStage:'development',goal:'Prepare a useful timetable capability',completionCriteria:['Actual published timetable result'],scope:{},reason:'explicit-goal',evidenceRefs:[]});

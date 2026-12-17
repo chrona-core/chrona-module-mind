@@ -94,14 +94,14 @@ try {
     decode<Overview>(reply); ready = true; break;
   }
   assert.ok(ready, "Mind's real index.ts did not register its tool handler");
-  for (let attempt = 0; attempt < 80 && callsFor("web.page-set").length < 1; attempt++) await Bun.sleep(25);
-  assert.equal(callsFor("web.page-set").length, 1, "Startup registers the Mind work page");
-  // The harness starts with symbolic bindings; directory results reach the child on its next event.
-  const activated = await module.send({ trigger: { kind: "activated", id: "activated", firedAt: now }, now, params: {} });
-  assert.equal(activated.error, undefined);
-  assert.equal(callsFor("web.page-set").length, 2, "Activation registers the Mind work page again");
+  assert.equal(callsFor("web.page-set").length, 0);
+  for (let i = 0; i < 2; i++) {
+    const reply = await module.send({ trigger: { kind: "register", id: "register", firedAt: now }, now, params: {} });
+    assert.equal(reply.error, undefined);
+  }
+  assert.equal(callsFor("web.page-set").length, 2);
   const registration = callsFor("web.page-set")[1].params;
-  assert.deepEqual(registration.target, { moduleId: "web", tool: "page-set" });
+  assert.deepEqual(registration.target, { moduleId: ids.web, tool: "page-set" });
   assert.ok(typeof registration.args.javascript === "string" && registration.args.javascript.length > 0);
   assert.ok(typeof registration.args.css === "string" && registration.args.css.length > 0);
   assert.ok((registration.args.tools as string[]).includes("overview"));

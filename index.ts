@@ -48,7 +48,7 @@ const observe:CoreCall=(target,args,options)=>runtime.observe(target,args,option
 const sources=new CoreSources(store,service,observe,async()=>{const id=chrona.dependencies['chat'];if(!id)return undefined;const rows=await directoryRows((target,args)=>runtime.observe(target,args,undefined,'source-control'));const row=rows.find(m=>m.id===id||m.name===id);return row?.activeHash?{moduleId:row.id,hash:row.activeHash}:undefined;});
 const TOOLS=['overview','detail','settings','context','remember','pursue','control','feedback','forget','applications','delivery','artifact','check','recovery'];
 const taskView=new CoreTaskView(store,service,actions,()=>runtime.journal.all(),{chatIdentity:()=>chrona.dependencies['chat'],deliveries:delivery,readApprovals:id=>applicationAdapter().readApprovals(id,RUNTIME_ACCESS)});
-const tools=new Set([...TOOLS,'delivery-prepare','updates','progress','action','organized','observe','verdict','admission-verdict','task-view','task-control','follow-up-authorized']);let pagesReady=false,maintaining=false,closed=false;
+const tools=new Set([...TOOLS,'delivery-prepare','updates','progress','action','organized','observe','verdict','admission-verdict','task-view','task-control','follow-up-authorized']);let closed=false;
 const log=(event:string,error:unknown)=>console.error(JSON.stringify({component:'mind',event,error:error instanceof Error?error.message.slice(0,500):String(error).slice(0,500)}));
 async function directoryRows(call:CoreCall){
  const rows:{id:string;name:string;activeHash:string}[]=[],seen=new Set<string>();let cursor:string|undefined;
@@ -143,17 +143,13 @@ function publishWorkbenchChanges() {
   }
  }catch(error){log('web_publish_failed',error);}
 }
-async function register(){
- if(maintaining)return;maintaining=true;
- try{
-  if(!pagesReady&&chrona.dependencies['web']){
+on('register',async()=>{
+   if(!chrona.dependencies.web)throw new Error('Mind requires Web');
    const javascript=readFileSync(join(chrona.paths.module,'dist/workspace.js'),'utf8'),css=readFileSync(join(chrona.paths.module,'dist/workspace.css'),'utf8');
    await chrona.call({moduleId:chrona.dependencies.web,tool:'page-set'},{id:'main',title:meta.title,description:meta.descriptionEn,...('icon' in meta?{icon:meta.icon}:{}),
     localizations:{'zh-CN':{title:meta.titleZh,description:meta.description}},layout:'document',javascript,css,props:{view:'overview',moduleId:self().moduleId},tools:TOOLS});
-   pagesReady=true;
-  }
- }catch(error){log('page_registration_failed',error);}finally{maintaining=false;}
-}
+   return {};
+});
 let sourceError:string|undefined;
 const observationCoordinator:CoreObservationCoordinator=new CoreObservationCoordinator(async()=>{
  if(closed)return;
@@ -390,7 +386,6 @@ on('tool',async event=>{
   throw new ModelError('failed',error instanceof Error?error.message:'Mind operation failed');
  }
 });
-on('activated',async()=>{pagesReady=false;await register();return {};});
-const reconciliationTimer=setInterval(()=>{void background();},10000),registrationTimer=setInterval(()=>{void register();},60000);
-onDisconnect(()=>{closed=true;clearTimeout(workbenchPublishTimer);clearInterval(reconciliationTimer);clearInterval(registrationTimer);void observationCoordinator.settled().catch(error=>log('observation_shutdown_failed',error)).finally(()=>{delivery.close();proof.close();runtime.close();notifications.close();actions.close();application?.close();store.close();});});
-void register().then(()=>{if(!closed)void background();});
+const reconciliationTimer=setInterval(()=>{void background();},10000);
+onDisconnect(()=>{closed=true;clearTimeout(workbenchPublishTimer);clearInterval(reconciliationTimer);void observationCoordinator.settled().catch(error=>log('observation_shutdown_failed',error)).finally(()=>{delivery.close();proof.close();runtime.close();notifications.close();actions.close();application?.close();store.close();});});
+void background();
